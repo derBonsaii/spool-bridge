@@ -25,6 +25,31 @@ def slot_name(slot: Slot) -> str:
     return f"AMS-HT {ams_id - 127}"
 
 
+def parse_k_profiles(items: list) -> list[dict]:
+    out = []
+    for it in items:
+        try:
+            out.append({"cali_idx": int(it.get("cali_idx")), "k": float(it.get("k_value")),
+                        "filament_id": str(it.get("filament_id") or ""),
+                        "name": str(it.get("name") or "")})
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def tray_cali(tray: dict) -> tuple:
+    """(cali_idx, k) eines AMS-Slots; (None, None) wenn nicht gemeldet."""
+    try:
+        cali = int(tray["cali_idx"]) if "cali_idx" in tray else None
+    except (TypeError, ValueError):
+        cali = None
+    try:
+        k = float(tray["k"]) if tray.get("k") not in (None, "") else None
+    except (TypeError, ValueError):
+        k = None
+    return cali, k
+
+
 class AmsState:
     """Hält den zusammengeführten AMS-Zustand aus (teilweise inkrementellen) Reports."""
 
@@ -94,6 +119,10 @@ class BambuPrinter:
         self.last_ams_reports: list = []  # Diagnose: letzte Roh-Meldungen zum AMS
         self._seq = 0
         self._client: Optional[mqtt.Client] = None
+        self.nozzle = "0.4"
+        # K-Profile (Flow Dynamics) aus dem Drucker: [{cali_idx, k, filament_id, name}]
+        self.k_profiles: list[dict] = []
+        self.k_profiles_loaded = False
 
     # ------------------------------------------------------------- Verbindung
     def start(self) -> None:
@@ -126,6 +155,7 @@ class BambuPrinter:
         log.info("%s: verbunden mit %s", self.name, self.host)
         client.subscribe(f"device/{self.serial}/report")
         self._publish({"pushing": {"sequence_id": self._next_seq(), "command": "pushall"}})
+        self.request_k_profiles()
 
     def _on_disconnect(self, client, userdata, flags, reason_code, properties):
         self.connected = False
@@ -136,7 +166,12 @@ class BambuPrinter:
             data = json.loads(msg.payload)
         except ValueError:
             return
-        ams = (data.get("print") or {}).get("ams")
+        pr = data.get("print") or {}
+        if pr.get("command") == "extrusion_cali_get" and isinstance(pr.get("filaments"), list):
+            self.k_profiles = parse_k_profiles(pr["filaments"])
+            self.k_profiles_loaded = True
+            log.info("%s: %d K-Profile geladen", self.name, len(self.k_profiles))
+        ams = pr.get("ams")
         if isinstance(ams, dict):
             self.last_ams_reports = (self.last_ams_reports + [ams])[-5:]
         if isinstance(ams, dict) and self.state.merge(ams):
@@ -171,6 +206,42 @@ class BambuPrinter:
         log.info("%s: setze %s -> %s %s #%s", self.name, slot_name(slot),
                  s.tray_type, s.tray_info_idx, s.tray_color)
         self._publish(cmd)
+
+    def request_k_profiles(self) -> None:
+        """Gespeicherte K-Profile (Flow Dynamics) des Druckers abfragen."""
+        self._publish({"print": {"sequence_id": self._next_seq(), "command": "extrusion_cali_get",
+                                 "filament_id": "", "nozzle_diameter": self.nozzle}})
+
+    def set_k(self, slot: Slot, cali_idx: int, filament_id: str) -> None:
+        """K-Profil für einen Slot auswählen (cali_idx -1 = Standardwert)."""
+        ams_id, idx = slot
+        log.info("%s: K-Profil %s für %s", self.name, cali_idx, slot_name(slot))
+        self._publish({"print": {
+            "sequence_id": self._next_seq(),
+            "command": "extrusion_cali_sel",
+            "ams_id": ams_id,
+            "tray_id": idx,
+            "slot_id": idx,
+            "cali_idx": cali_idx,
+            "filament_id": filament_id,
+            "nozzle_diameter": self.nozzle,
+        }})
+
+    async def wait_k_profiles(self, timeout: float = 6.0) -> None:
+        if self.k_profiles_loaded:
+            return
+        self.request_k_profiles()
+        deadline = time.monotonic() + timeout
+        while not self.k_profiles_loaded and time.monotonic() < deadline:
+            await asyncio.sleep(0.3)
+
+    async def verify_k(self, slot: Slot, cali_idx: int, timeout: float = 10.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if tray_cali(self.state.tray(slot))[0] == cali_idx:
+                return True
+            await asyncio.sleep(0.5)
+        return False
 
     async def verify_tray(self, slot: Slot, s: TraySetting, timeout: float = 15.0) -> bool:
         """Wartet, bis der Drucker die gesetzte Filament-ID für den Slot zurückmeldet."""

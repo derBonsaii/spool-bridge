@@ -80,6 +80,17 @@ def make_app(bridge: Bridge) -> web.Application:
         await bridge.assign_bambu(printer, slot, spool)
         return web.json_response({"result": "assigned"})
 
+    async def learn_pa(request):
+        data = await request.json()
+        printer = str(data.get("printer", ""))
+        if printer not in bridge.moonraker:
+            return web.json_response({"result": "error", "message": "kein Klipper-Drucker"}, status=400)
+        try:
+            return web.json_response(await bridge.learn_pa(printer))
+        except (ValueError, RuntimeError) as e:
+            bridge.event("warn", f"{printer}: {e}")
+            return web.json_response({"result": "error", "message": str(e)}, status=400)
+
     async def debug(request):
         out = {}
         for name, p in bridge.bambu.items():
@@ -89,6 +100,7 @@ def make_app(bridge: Bridge) -> web.Application:
                 "occupied": sorted(str(x) for x in p.state.occupied()),
                 "units": {str(k): v for k, v in p.state.units.items()},
                 "last_ams_reports": p.last_ams_reports,
+                "k_profiles": p.k_profiles,
             }
         return web.json_response(out, dumps=lambda o: json.dumps(o, ensure_ascii=False, indent=1))
 
@@ -102,6 +114,7 @@ def make_app(bridge: Bridge) -> web.Application:
     app.router.add_post("/api/weight", weight)
     app.router.add_post("/api/scale", scale_cmd)
     app.router.add_post("/api/assign", assign)
+    app.router.add_post("/api/learn_pa", learn_pa)
     app.router.add_get("/health", health)
     app.router.add_get("/api/debug", debug)
     return app

@@ -121,23 +121,37 @@ class Spoolman:
             return None
 
     # ------------------------------------------------------------ Extra-Felder
-    async def ensure_fields(self) -> None:
-        """Legt die benötigten Extra-Felder an, falls sie fehlen."""
+    async def ensure_fields(self, filament_fields: Optional[dict] = None) -> None:
+        """Legt die benötigten Extra-Felder an, falls sie fehlen.
+
+        filament_fields: zusätzliche Filament-Felder {key: (Name, Typ)}, z.B. K-Werte.
+        """
         wanted = {
-            "spool": {NFC_FIELD: "NFC Tag", BAMBU_UUID_FIELD: "Bambu Spulen-UUID",
-                      HOME_FIELD: "Stammplatz"},
-            "filament": {BAMBU_IDX_FIELD: "Bambu Filament-ID"},
+            "spool": {NFC_FIELD: ("NFC Tag", "text"), BAMBU_UUID_FIELD: ("Bambu Spulen-UUID", "text"),
+                      HOME_FIELD: ("Stammplatz", "text")},
+            "filament": {BAMBU_IDX_FIELD: ("Bambu Filament-ID", "text"), **(filament_fields or {})},
         }
         for entity, fields in wanted.items():
             existing = {f["key"] for f in await self._req("GET", f"/field/{entity}")}
-            for key, name in fields.items():
+            for key, (name, ftype) in fields.items():
                 if key not in existing:
                     await self._req(
                         "POST",
                         f"/field/{entity}/{key}",
-                        json={"name": name, "field_type": "text"},
+                        json={"name": name, "field_type": ftype},
                     )
                     log.info("Spoolman: Extra-Feld %s.%s angelegt", entity, key)
+
+    async def set_filament_extra(self, filament: dict, values: dict) -> None:
+        """Extra-Felder eines Filaments setzen (Werte werden JSON-kodiert, None = leeren)."""
+        extra = dict(filament.get("extra") or {})
+        for key, val in values.items():
+            if val is None:
+                extra.pop(key, None)
+            else:
+                extra[key] = json.dumps(val)
+        await self._req("PATCH", f"/filament/{filament['id']}", json={"extra": extra})
+        filament["extra"] = extra
 
     # ------------------------------------------------------------ Spulen
     async def spools(self) -> list[dict]:

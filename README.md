@@ -33,9 +33,10 @@ NFC-Spulenerkennung und Spulenwaage für **Bambu Lab X2D** (AMS) und **Klipper/M
 8. [Zusammen mit Bambuddy](#8-zusammen-mit-bambuddy)
 9. [Alltag](#9-alltag)
 10. [Verbrauchserfassung](#10-verbrauchserfassung)
-11. [Konfiguration (config.yaml)](#11-konfiguration-configyaml)
-12. [Fehlersuche und Diagnose](#12-fehlersuche-und-diagnose)
-13. [Bekannte Grenzen](#13-bekannte-grenzen)
+11. [K-Wert und Pressure Advance](#11-k-wert-und-pressure-advance)
+12. [Konfiguration (config.yaml)](#12-konfiguration-configyaml)
+13. [Fehlersuche und Diagnose](#13-fehlersuche-und-diagnose)
+14. [Bekannte Grenzen](#14-bekannte-grenzen)
 
 ---
 
@@ -88,7 +89,7 @@ In der TrueNAS-Shell (System → Shell) einen Ordner anlegen. Pool und Pfad pass
 mkdir -p /mnt/<pool>/apps/spool-bridge
 ```
 
-Kopiere [`config.example.yaml`](config.example.yaml) als `config.yaml` in diesen Ordner und trage die Werte ein (Abschnitt 11). Bearbeiten geht in der Shell mit `nano /mnt/<pool>/apps/spool-bridge/config.yaml`. Speichern mit **Ctrl+O**, Enter, dann **Ctrl+X**.
+Kopiere [`config.example.yaml`](config.example.yaml) als `config.yaml` in diesen Ordner und trage die Werte ein (Abschnitt 12). Bearbeiten geht in der Shell mit `nano /mnt/<pool>/apps/spool-bridge/config.yaml`. Speichern mit **Ctrl+O**, Enter, dann **Ctrl+X**.
 
 ### 3.3 App installieren
 
@@ -417,7 +418,40 @@ Bis eine neue Spule das erste Mal gewogen wird, steht in Spoolman das volle Nenn
 
 ---
 
-## 11. Konfiguration (config.yaml)
+## 11. K-Wert und Pressure Advance
+
+Die Bridge merkt sich pro Filament den **K-Wert des X2D** (Flow Dynamics) und den **Pressure Advance des SV08** und stellt ihn automatisch ein, sobald die Spule erkannt wird.
+
+**Wo die Werte stehen:** In Spoolman beim **Filament** (nicht bei der Spule), in den Extra-Feldern **K-Wert X2D**, **K-Profil X2D** und **Pressure Advance SV08**. Die Felder legt die Bridge beim Start selbst an, je Drucker aus der `config.yaml` eines. Du kannst die Werte dort auch von Hand eintragen oder ändern.
+
+**Gilt für alle Farben einer Produktlinie:** Hat ein Filament keinen eigenen Wert, nimmt die Bridge den Wert einer anderen Farbe **derselben Produktlinie vom selben Hersteller**. Als Produktlinie gilt die Bambu-Filament-ID (z.B. alle «PLA Matte») oder sonst das erste Wort des Namens ohne Material («Matte Charcoal» und «Matte Ivory White» → «Matte»). Du kalibrierst also eine Farbe, und alle anderen dieser Linie ziehen mit. Weicht eine Farbe ab (Silk, Glitzer, Carbon), kalibrierst du sie zusätzlich. Ein eigener Wert hat immer Vorrang. Auf der Statusseite steht neben dem Wert **(Linie)** bzw. ein **\***, wenn er übernommen ist.
+
+### X2D (nur 0.4-mm-Düse)
+
+1. Spule ins AMS stecken (Scan bzw. RFID wie gewohnt), sodass die Bridge sie dem Slot zuordnet.
+2. Am Drucker oder in Bambu Studio die **Flow-Dynamics-Kalibrierung** machen und das Ergebnis als Profil speichern.
+3. Das Profil **für diesen Slot auswählen** (Drucker: Slot antippen → K-Wert bzw. Flow Dynamics; Bambu Studio: Slot im Gerät-Tab).
+4. Die Bridge sieht die Änderung im AMS-Bericht und schreibt K-Wert und Profilnummer zum Filament in Spoolman. In den Ereignissen steht «K … in Spoolman gespeichert».
+
+Ab dann wählt die Bridge beim Einlegen einer Spule dieser Linie das passende Profil im Drucker selbst aus («K … gesetzt»). Der Drucker braucht dafür das Profil in seiner Liste. Die Bridge verweist nur darauf und legt keine Profile an. Fehlt es (z.B. nach einem Zurücksetzen), erscheint eine Warnung.
+
+In den ersten 20 Sekunden nach dem Einlegen lernt die Bridge nichts, weil dann der Drucker selbst das Profil wechselt.
+
+Ist beim Druckstart in Bambu Studio **«Flow-Dynamics-Kalibrierung»** angehakt, misst der Drucker neu und nutzt dieses Ergebnis statt des gewählten Profils. Für die gespeicherten Werte das Häkchen weglassen.
+
+### SV08
+
+1. Spule am Leser des SV08 scannen (wird aktive Spule).
+2. Pressure Advance wie gewohnt kalibrieren und mit `SET_PRESSURE_ADVANCE ADVANCE=…` setzen (oder in Mainsail/Fluidd).
+3. Auf der Statusseite beim SV08 **PA vom Drucker übernehmen** drücken. Die Bridge liest den aktuellen Wert aus Klipper und speichert ihn beim Filament.
+
+Beim nächsten Scan einer Spule dieser Linie sendet die Bridge `SET_PRESSURE_ADVANCE` an den SV08. Der Wert gilt bis zum nächsten Neustart von Klipper.
+
+> **Achtung Slicer:** Setzt dein Filamentprofil in Orca einen eigenen Pressure Advance (Häkchen «Pressure advance» im Filament), überschreibt das beim Druckstart den Wert der Bridge. Für die automatische Übernahme dort das Häkchen ausschalten.
+
+---
+
+## 12. Konfiguration (config.yaml)
 
 Vorlage: [`config.example.yaml`](config.example.yaml)
 
@@ -454,7 +488,7 @@ Nach Änderungen die App in TrueNAS neu starten.
 
 ---
 
-## 12. Fehlersuche und Diagnose
+## 13. Fehlersuche und Diagnose
 
 | Symptom | Ursache / Lösung |
 |---|---|
@@ -491,10 +525,10 @@ Nach Änderungen die App in TrueNAS neu starten.
 
 ---
 
-## 13. Bekannte Grenzen
+## 14. Bekannte Grenzen
 
 - **Automatische Slot-Erkennung nur für AMS-Slots** (AMS / AMS 2 Pro, über die Belegungsbits des Druckers). Die externe Spule zeigt die Bridge noch nicht an. AMS HT ist nicht getestet.
-- **K-Wert (Pressure Advance)** wird nicht gesetzt. Der Drucker nutzt seine eigene Kalibrierung.
+- **K-Profil-Befehl am X2D:** `extrusion_cali_get` / `extrusion_cali_sel` sind nach dem Format der übrigen Bambu-Drucker gebaut und am X2D noch zu bestätigen. Die Bridge prüft nach jedem Setzen die Rückmeldung und warnt, wenn sie ausbleibt. Neue K-Profile legt die Bridge nicht selbst im Drucker an.
 - **Slot-Befehl am X2D:** `ams_filament_setting` wird mit `ams_id`, `tray_id` und `slot_id` gesendet. Ob der X2D genau dieses Format annimmt, ist am Gerät noch zu bestätigen. Die Bridge liest nach jedem Setzen die Rückmeldung und warnt, wenn sie ausbleibt.
 - **SV08 mit mehreren Werkzeugen (INDX) oder Tradrack/Happy Hare** wird noch nicht unterstützt. Der SV08 bekommt eine aktive Spule.
 

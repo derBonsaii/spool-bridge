@@ -9,17 +9,18 @@ from collections import deque
 from typing import Callable, Optional
 
 from . import __version__
-from .bambu import BambuPrinter, Slot, slot_name
+from .bambu import BambuPrinter, Slot, slot_name, tray_cali
 from .config import Config
 from .detector import SlotDetector
 from .filament import bambu_spool_info, tray_setting
 from .moonraker import Moonraker
+from .tuning import find_profile, k_cali_key, k_key, extra_number, pa_key, resolve
 from .spoolman import Spoolman, empty_spool_weight, filament_label, spool_tags, uid_matches, normalize_uid, spool_choice_label, spool_label
 
 log = logging.getLogger(__name__)
 
 
-def spool_view(spool: dict) -> dict:
+def spool_view(spool: dict, tuning: Optional[list] = None) -> dict:
     """Spule fürs Web-UI."""
     f = spool.get("filament") or {}
     color = (f.get("color_hex") or "")
@@ -35,6 +36,7 @@ def spool_view(spool: dict) -> dict:
         "empty": empty_spool_weight(spool),
         "location": spool.get("location") or "",
         "tags": len(spool_tags(spool)),
+        "tuning": tuning or [],
     }
 
 
@@ -95,6 +97,21 @@ class Bridge:
         self._rfid: dict[str, dict] = {}  # printer -> slot -> {uuid, spool_id, remain}
         self.scales: dict[str, ScaleState] = {}
         self.updates = None  # UpdateChecker, falls aktiv
+        self._k_seen: dict[tuple, tuple] = {}   # (drucker, slot) -> (cali_idx, k) zuletzt gemeldet
+        self._k_quiet: dict[tuple, float] = {}  # (drucker, slot) -> bis dann nichts lernen
+
+    K_QUIET = 20.0  # s nach Einlegen/Setzen: K-Änderungen kommen von uns/dem Drucker, nicht vom Nutzer
+
+    def filament_fields(self) -> dict:
+        """Extra-Felder am Filament für die Drucker aus der Konfiguration."""
+        fields = {}
+        for name, p in self.cfg.printers.items():
+            if p.type == "bambu":
+                fields[k_key(name)] = (f"K-Wert {name}", "float")
+                fields[k_cali_key(name)] = (f"K-Profil {name}", "integer")
+            else:
+                fields[pa_key(name)] = (f"Pressure Advance {name}", "float")
+        return fields
 
     # ------------------------------------------------------------ Setup
     def add_bambu(self, printer: BambuPrinter) -> None:
@@ -281,12 +298,32 @@ class Bridge:
 
     # ------------------------------------------------------------ Moonraker
     async def _assign_moonraker(self, printer: str, spool: dict) -> None:
-        await self.moonraker[printer].set_active_spool(spool["id"])
+        mr = self.moonraker[printer]
+        await mr.set_active_spool(spool["id"])
         loc = self._location(printer)
         await self.spoolman.move_all(loc, self.cfg.storage_location, except_id=spool["id"])
         await self.spoolman.place(spool, loc, self._is_printer_location)
         self._invalidate()
         self.event("ok", f"{printer}: aktive Spule {spool_label(spool)}")
+        pa, src = resolve(spool.get("filament") or {}, await self.cached_filaments(0), pa_key(printer))
+        if pa is not None:
+            await mr.set_pressure_advance(pa)
+            via = f" (übernommen von {spool_label({'filament': src})})" if src else ""
+            self.event("ok", f"{printer}: Pressure Advance {pa:.4f}{via} gesetzt")
+
+    async def learn_pa(self, printer: str) -> dict:
+        """Aktuellen Pressure Advance des Druckers beim Filament der aktiven Spule speichern."""
+        mr = self.moonraker[printer]
+        loc = self._location(printer)
+        spool = next((s for s in await self.cached_spools(0) if s.get("location") == loc), None)
+        if spool is None:
+            raise ValueError("keine aktive Spule – zuerst Spule am Leser scannen")
+        pa = await mr.pressure_advance()
+        await self.spoolman.set_filament_extra(spool["filament"], {pa_key(printer): round(pa, 4)})
+        self._invalidate()
+        self.event("ok", f"{printer}: Pressure Advance {pa:.4f} für {spool_label(spool)} gespeichert "
+                         f"– gilt auch für andere Farben dieser Produktlinie ohne eigenen Wert")
+        return {"result": "saved", "pa": pa}
 
     # ------------------------------------------------------------ Bambu
     def on_bambu_update(self, printer: BambuPrinter) -> None:
@@ -302,6 +339,10 @@ class Bridge:
         for slot in removed:
             seen.pop(slot, None)
             self._spawn(self._slot_emptied(printer.name, slot))
+        for key in [k for k in self._k_seen if k[0] == printer.name and k[1] not in occupied]:
+            del self._k_seen[key]
+        for slot in occupied:
+            self._check_k(printer, slot)
 
         # Original-Bambu-Spulen (RFID): automatisch in Spoolman anlegen bzw. nachführen
         for slot in occupied:
@@ -320,6 +361,76 @@ class Bridge:
             elif known["spool_id"] and info["remain_pct"] != known["remain"] and info["remaining"] is not None:
                 known["remain"] = info["remain_pct"]
                 self._spawn(self._sync_remaining(known["spool_id"], info["remaining"]))
+
+    # ------------------------------------------------------------ K-Wert (Bambu)
+    def _check_k(self, printer: BambuPrinter, slot: Slot) -> None:
+        """Hat jemand am Drucker/in Bambu Studio ein K-Profil für den Slot gewählt -> lernen."""
+        key = (printer.name, slot)
+        cali, k = tray_cali(printer.state.tray(slot))
+        if cali is None:
+            return
+        prev = self._k_seen.get(key)
+        self._k_seen[key] = (cali, k)
+        if prev is None:  # frisch eingelegt (oder Bridge neu gestartet): nur merken
+            self._k_quiet[key] = self.clock() + self.K_QUIET
+            return
+        if prev == (cali, k) or cali < 0 or not k or k <= 0:
+            return
+        if self.clock() < self._k_quiet.get(key, 0):
+            return
+        self._spawn(self._learn_k(printer.name, slot, cali, k))
+
+    async def _learn_k(self, printer: str, slot: Slot, cali: int, k: float) -> None:
+        loc = self._location(printer, slot)
+        spool = next((s for s in await self.cached_spools(0) if s.get("location") == loc), None)
+        if spool is None:
+            self.event("info", f"{printer} {slot_name(slot)}: K {k:.3f} gewählt, aber keine Spule "
+                               f"aus Spoolman in diesem Slot – nicht gespeichert")
+            return
+        f = spool.get("filament") or {}
+        current, _src = resolve(f, await self.cached_filaments(0), k_key(printer))
+        own_cali = extra_number(f, k_cali_key(printer))
+        if current is not None and abs(current - k) < 1e-6 and (_src is not None or own_cali == cali):
+            return  # nichts Neues (z.B. von der Bridge selbst gesetzt)
+        await self.spoolman.set_filament_extra(f, {k_key(printer): round(k, 4),
+                                                   k_cali_key(printer): cali})
+        self._invalidate()
+        p = self.bambu[printer]
+        prof = next((x for x in p.k_profiles if x["cali_idx"] == cali), None)
+        if prof is None:
+            p.request_k_profiles()  # neues Profil -> Liste auffrischen
+        name = f" (Profil «{prof['name']}»)" if prof and prof.get("name") else ""
+        self.event("ok", f"{printer}: K {k:.3f}{name} für {spool_label(spool)} in Spoolman gespeichert "
+                         f"– gilt auch für andere Farben dieser Produktlinie ohne eigenen Wert")
+
+    async def apply_k(self, printer: str, slot: Slot, spool: dict, filament_id: str) -> None:
+        """Gespeicherten K-Wert des Filaments im Drucker für den Slot auswählen."""
+        f = spool.get("filament") or {}
+        k, src = resolve(f, await self.cached_filaments(0), k_key(printer))
+        if k is None:
+            return
+        cali = extra_number(src or f, k_cali_key(printer))
+        p = self.bambu[printer]
+        await p.wait_k_profiles()
+        prof = find_profile(p.k_profiles, k, int(cali) if cali is not None else None, filament_id)
+        via = f" (übernommen von {spool_label({'filament': src})})" if src else ""
+        if prof is None:
+            self.event("warn", f"{printer} {slot_name(slot)}: K {k:.3f}{via} für {spool_label(spool)} "
+                               f"gespeichert, aber kein passendes K-Profil im Drucker – Profil am "
+                               f"Drucker/in Bambu Studio anlegen und einmal für den Slot wählen")
+            return
+        key = (printer, slot)
+        self._k_quiet[key] = self.clock() + self.K_QUIET
+        if tray_cali(p.state.tray(slot))[0] == prof["cali_idx"]:
+            return  # schon gewählt
+        p.set_k(slot, prof["cali_idx"], prof["filament_id"] or filament_id)
+        ok = await p.verify_k(slot, prof["cali_idx"])
+        self._k_quiet[key] = self.clock() + self.K_QUIET
+        if ok:
+            self.event("ok", f"{printer} {slot_name(slot)}: K {k:.3f}{via} gesetzt")
+        else:
+            self.event("warn", f"{printer} {slot_name(slot)}: K-Profil gesendet, aber keine "
+                               f"Bestätigung – am Drucker prüfen")
 
     async def _learn_bambu_tag(self, printer: str, slot: Slot, info: dict) -> None:
         """Bambuddy-Modus: nur die RFID-Kennung an die (von Bambuddy angelegte) Spule hängen."""
@@ -341,6 +452,7 @@ class Bridge:
             self._invalidate()
             self.event("info", f"{printer} {slot_name(slot)}: {spool_label(spool)} – RFID-Tag für "
                                f"Leser/Waage gemerkt")
+        await self.apply_k(printer, slot, spool, info["idx"])
 
     async def _register_bambu_spool(self, printer: str, slot: Slot, info: dict) -> None:
         try:
@@ -382,6 +494,9 @@ class Bridge:
         entry = self._rfid.get(printer, {}).get(slot)
         if entry and entry["uuid"] == info["uuid"]:
             entry["spool_id"] = spool["id"]
+        if not spool.get("filament"):
+            spool = await self.spoolman.spool(spool["id"])
+        await self.apply_k(printer, slot, spool, info["idx"])
 
     async def _sync_remaining(self, spool_id: int, grams: float) -> None:
         await self.spoolman.set_remaining(spool_id, grams)
@@ -393,6 +508,7 @@ class Bridge:
     async def assign_bambu(self, printer: str, slot: Slot, spool: dict) -> None:
         p = self.bambu[printer]
         setting = tray_setting(spool)
+        self._k_quiet[(printer, slot)] = self.clock() + self.K_QUIET  # Drucker wechselt evtl. selbst das Profil
         p.set_tray(slot, setting)
         loc = self._location(printer, slot)
         await self.spoolman.move_all(loc, self.cfg.storage_location, except_id=spool["id"],
@@ -405,6 +521,7 @@ class Bridge:
         else:
             self.event("warn", f"{printer} {slot_name(slot)}: Befehl gesendet, aber keine Bestätigung "
                                f"vom Drucker – Slot am Display prüfen")
+        await self.apply_k(printer, slot, spool, setting.tray_info_idx)
 
     async def _slot_emptied(self, printer: str, slot: Slot) -> None:
         loc = self._location(printer, slot)
@@ -417,10 +534,26 @@ class Bridge:
     async def state(self) -> dict:
         try:
             spools = await self.cached_spools()
-            filaments = await self.cached_filaments() if self.unknown else []
+            filaments = await self.cached_filaments()
         except Exception as e:  # Spoolman nicht erreichbar
             spools, filaments = [], []
             log.warning("Spoolman nicht erreichbar: %s", e)
+        all_fil = filaments
+        tuning_keys = []
+        for name, p in self.cfg.printers.items():
+            if p.type == "bambu":
+                tuning_keys.append((f"K {name}", k_key(name), 3))
+            else:
+                tuning_keys.append((f"PA {name}", pa_key(name), 4))
+
+        def tuning(sp: dict) -> list:
+            out = []
+            for label, key, digits in tuning_keys:
+                val, src = resolve(sp.get("filament") or {}, all_fil, key)
+                if val is not None:
+                    out.append({"label": label, "value": round(val, digits), "inherited": src is not None})
+            return out
+
         by_loc = {s.get("location"): spool_label(s) for s in spools if s.get("location")}
         by_id = {s["id"]: spool_label(s) for s in spools}
 
@@ -439,6 +572,7 @@ class Bridge:
                         "type": tray.get("tray_type", ""),
                         "color": (tray.get("tray_color") or "")[:6],
                         "spool": by_loc.get(self._location(name, slot), ""),
+                        "k": tray_cali(tray)[1],
                     })
             armed = det.armed_spool
             printers.append({"name": name, "type": "bambu", "connected": p.connected,
@@ -461,7 +595,7 @@ class Bridge:
                 "weight": sc.weight,
                 "uid": sc.uid,
                 "pending": sc.cmd or "",
-                "spool": spool_view(spool) if spool else None,
+                "spool": spool_view(spool, tuning(spool)) if spool else None,
                 "unknown_tag": bool(sc.uid) and (self.unknown or {}).get("uid") == sc.uid,
             })
         return {
@@ -469,11 +603,12 @@ class Bridge:
             "update": self.updates.update_available if self.updates else None,
             "printers": printers,
             "scales": scales,
-            "inventory": sorted((spool_view(sp) for sp in spools),
+            "inventory": sorted((spool_view(sp, tuning(sp)) for sp in spools),
                                 key=lambda x: (x["location"].lower(), x["label"].lower())),
             "events": list(self.events),
             "unknown": self.unknown,
-            "filaments": sorted(({"id": f["id"], "label": filament_label(f)} for f in filaments),
+            "filaments": sorted(({"id": f["id"], "label": filament_label(f)}
+                                 for f in (filaments if self.unknown else [])),
                                 key=lambda x: x["label"].lower()),
             "spools": sorted(({"id": s["id"], "label": spool_choice_label(s)} for s in spools),
                              key=lambda x: x["label"].lower()),

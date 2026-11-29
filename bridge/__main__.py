@@ -41,7 +41,7 @@ async def main() -> None:
 
         for attempt in range(30):
             try:
-                await spoolman.ensure_fields()
+                await spoolman.ensure_fields(bridge.filament_fields())
                 break
             except Exception as e:  # Spoolman startet evtl. noch
                 log.warning("Spoolman noch nicht erreichbar (%s) – neuer Versuch in 10 s", e)

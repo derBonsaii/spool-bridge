@@ -202,7 +202,8 @@ function renderScales(st) {
         <div class="mute small">${esc(sp.vendor)}${sp.location ? " · " + esc(sp.location) : ""}</div>
         <div class="bar ${lv.cls}"><i style="width:${lv.pct}%"></i></div>
         <div><b>${fmtG(sp.remaining)} g</b> Rest${sp.total ? ` von ${fmtG(sp.total)} g` : ""}
-          <span class="mute small">${sp.empty !== null && sp.empty !== undefined ? ` · Leerspule ${fmtG(sp.empty)} g` : " · Leergewicht fehlt in Spoolman!"}</span></div>`;
+          <span class="mute small">${sp.empty !== null && sp.empty !== undefined ? ` · Leerspule ${fmtG(sp.empty)} g` : " · Leergewicht fehlt in Spoolman!"}</span></div>
+        ${tuningHtml(sp)}`;
     } else if (s.unknown_tag) {
       html = `<div class="name warn">Neuer Tag</div><div class="mute small">oben einer Spule oder einem Filament zuweisen</div>`;
     } else if (s.uid) {
@@ -214,6 +215,13 @@ function renderScales(st) {
   }
 }
 
+function tuningHtml(sp) {
+  if (!sp.tuning || !sp.tuning.length) return "";
+  return `<div class="small" style="margin-top:4px">` + sp.tuning.map(t =>
+    `<span class="mute">${esc(t.label)}</span> <b>${t.value}</b>${t.inherited ? '<span class="mute" title="von einer anderen Farbe derselben Produktlinie übernommen"> (Linie)</span>' : ""}`
+  ).join(" &nbsp;·&nbsp; ") + `</div>`;
+}
+
 /* ---------- Drucker ---------- */
 function renderPrinters(st) {
   if (!changed("printers", [st.printers, st.spools])) return;
@@ -223,19 +231,24 @@ function renderPrinters(st) {
     const dot = `<span class="dot" style="background:${p.connected ? "var(--ok)" : "var(--err)"}"></span>`;
     if (p.type === "moonraker") {
       return `<section class="card"><h2>${dot}${esc(p.name)} <span class="mute small">Klipper</span></h2>
-        ${p.spool ? `Aktive Spule: <b>${esc(p.spool)}</b>` : '<span class="mute">keine aktive Spule</span>'}</section>`;
+        ${p.spool ? `Aktive Spule: <b>${esc(p.spool)}</b>
+          <div style="margin-top:8px"><button data-pa="${esc(p.name)}" title="Liest den aktuell im Klipper gesetzten Pressure Advance und speichert ihn beim Filament dieser Spule">PA vom Drucker übernehmen</button></div>` : '<span class="mute">keine aktive Spule</span>'}</section>`;
     }
     const armed = p.armed ? `<div class="armed"><b>${esc(p.armed_label || "Spule")}</b> bereit – jetzt in einen AMS-Slot stecken</div>` : "";
     const slots = p.slots.map(s => `<div class="slot">
         <div class="n"><span>${esc(s.name)}</span><span>${s.occupied ? "belegt" : "leer"}</span></div>
         ${s.occupied
           ? `<div style="display:flex;gap:6px;align-items:flex-start;margin-top:2px">${sw(s.color)}<span>${esc(s.spool || s.type || "?")}</span></div>
+             ${s.k !== null && s.k !== undefined ? `<div class="mute small">K ${Number(s.k).toFixed(3)}</div>` : ""}
              ${s.spool ? "" : '<div class="mute small">nicht in Spoolman zugeordnet</div>'}
              <div class="assign"><select data-p="${esc(p.name)}" data-a="${s.ams_id}" data-s="${s.slot}">${spoolOpts}</select><button>Setzen</button></div>`
           : '<div class="mute">–</div>'}</div>`).join("");
     return `<section class="card"><h2>${dot}${esc(p.name)} <span class="mute small">${p.connected ? "verbunden" : "nicht verbunden"}</span></h2>${armed}
       <div class="slots">${slots || '<span class="mute">Noch keine AMS-Daten</span>'}</div></section>`;
   }).join("");
+  document.querySelectorAll("[data-pa]").forEach(b => b.onclick = async () => {
+    b.disabled = true; await post("/api/learn_pa", {printer:b.dataset.pa}); b.disabled = false; refresh();
+  });
   document.querySelectorAll(".assign button").forEach(b => b.onclick = async () => {
     const sel = b.previousElementSibling; if (!sel.value) return;
     busy = true;
@@ -258,7 +271,7 @@ function renderInventory(st) {
     if (grp !== "none" && k !== last) { html += `<tr class="group"><td colspan="4">${esc(k)}</td></tr>`; last = k; }
     const lv = level(s.remaining, s.total);
     html += `<tr><td>${sw(s.color)}</td>
-      <td>${esc(s.label)}<div class="mute small">${esc(s.vendor)}${s.tags ? "" : " · ohne Tag"}</div></td>
+      <td>${esc(s.label)}<div class="mute small">${esc(s.vendor)}${s.tags ? "" : " · ohne Tag"}${(s.tuning||[]).map(t => ` · ${esc(t.label)} ${t.value}${t.inherited ? "*" : ""}`).join("")}</div></td>
       <td class="num">${fmtG(s.remaining)} g<span class="mini ${lv.cls}"><i style="width:${lv.pct}%"></i></span></td>
       <td class="small">${esc(s.location)}</td></tr>`;
   }

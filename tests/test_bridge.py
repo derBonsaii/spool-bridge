@@ -173,6 +173,7 @@ class FakePrinter(BambuPrinter):
         super().__init__(name, "127.0.0.1", "SERIAL", "code", on_update, loop)
         self.sent = []
         self.connected = True
+        self.fake_profiles = []
 
     def start(self):
         pass
@@ -180,6 +181,14 @@ class FakePrinter(BambuPrinter):
     def _publish(self, payload):
         self.sent.append(payload)
         cmd = payload.get("print", {})
+        if cmd.get("command") == "extrusion_cali_get":
+            self.loop.call_soon(self._on_message, None, None, type("M", (), {"payload": json.dumps(
+                {"print": {"command": "extrusion_cali_get", "filaments": self.fake_profiles}})})())
+        if cmd.get("command") == "extrusion_cali_sel":
+            prof = next((p for p in self.fake_profiles if p["cali_idx"] == cmd["cali_idx"]), None)
+            self.report({"ams": [{"id": str(cmd["ams_id"]), "tray": [
+                {"id": str(cmd["tray_id"]), "cali_idx": cmd["cali_idx"],
+                 "k": float(prof["k_value"]) if prof else 0.02}]}]})
         if cmd.get("command") == "ams_filament_setting":
             # Drucker bestätigt die Einstellung im nächsten Report
             self.report({"ams": [{"id": str(cmd["ams_id"]), "tray": [
@@ -614,3 +623,148 @@ async def test_update_banner_in_state(env):
     assert (await bridge.state())["update"] == "99.0.0"
     uc.latest = "0.0.1"
     assert (await bridge.state())["update"] is None
+
+
+# ---------------------------------------------------------------- K-Wert / Pressure Advance
+from bridge.tuning import find_profile, line_key, resolve  # noqa: E402
+
+BAMBU_V = {"id": 1, "name": "Bambu Lab"}
+
+
+def _fil(fid, name, material="PLA", vendor=BAMBU_V, **extra):
+    return {"id": fid, "name": name, "material": material, "vendor": vendor,
+            "color_hex": "333333", "extra": {k: json.dumps(v) for k, v in extra.items()}}
+
+
+def test_resolve_uses_same_product_line():
+    a = _fil(1, "Matte Charcoal", k_x2d=0.028)
+    b = _fil(2, "Matte Ivory White")
+    c = _fil(3, "Basic Black", k_x2d=0.020)
+    d = _fil(4, "Matte Black", vendor={"id": 2, "name": "Polytera"})
+    fil = [a, b, c, d]
+    assert resolve(a, fil, "k_x2d") == (0.028, None)
+    assert resolve(b, fil, "k_x2d") == (0.028, a)
+    assert resolve(d, fil, "k_x2d") == (None, None)  # anderer Hersteller
+    assert line_key(_fil(5, "PLA Matte Grey")) == line_key(b)
+    # Bambu-Filament-ID definiert die Linie, auch wenn der Name abweicht
+    e = _fil(6, "Charcoal", bambu_idx="GFA01", k_x2d=0.03)
+    f = _fil(7, "Ivory", bambu_idx="GFA01")
+    assert resolve(f, fil + [e, f], "k_x2d") == (0.03, e)
+
+
+def test_find_profile_prefers_saved_index():
+    profs = [{"cali_idx": 1, "k": 0.028, "filament_id": "GFA01", "name": "a"},
+             {"cali_idx": 4, "k": 0.0282, "filament_id": "GFL99", "name": "b"}]
+    assert find_profile(profs, 0.028, 4, "GFA01")["cali_idx"] == 4
+    assert find_profile(profs, 0.028, None, "GFA01")["cali_idx"] == 1
+    assert find_profile(profs, 0.040, 1, "GFA01") is None
+
+
+async def test_k_learned_on_printer_and_applied_to_other_color(env):
+    fake, bridge, printer, clock = env
+    fake.vendors.append(BAMBU_V)
+    fa, fb = _fil(1, "Matte Charcoal"), _fil(2, "Matte Ivory White")
+    fake.filaments += [fa, fb]
+    fake.spools = {
+        10: {"id": 10, "location": "Lager", "filament": fa, "extra": {"nfc_id": json.dumps("AA01")}},
+        11: {"id": 11, "location": "Lager", "filament": fb, "extra": {"nfc_id": json.dumps("BB02")}},
+    }
+    printer.fake_profiles = [{"cali_idx": 3, "k_value": "0.028000", "filament_id": "GFL99",
+                              "name": "Matte 0.4"}]
+    printer.report({"ams": [{"id": "0", "tray": [{"id": str(i)} for i in range(4)]}],
+                    "tray_exist_bits": "0"})
+
+    await bridge.handle_scan("x2d", "AA01")
+    clock["t"] = 5
+    printer.report({"tray_exist_bits": "1"})
+    await _settle(bridge)
+    assert fake.spools[10]["location"] == "X2D AMS A1"
+    printer.report({"ams": [{"id": "0", "tray": [{"id": "0", "cali_idx": -1, "k": 0.02}]}]})
+
+    # Nutzer kalibriert am Drucker und wählt das Profil für den Slot
+    clock["t"] = 60
+    printer.report({"ams": [{"id": "0", "tray": [{"id": "0", "cali_idx": 3, "k": 0.028}]}]})
+    await _settle(bridge)
+    assert json.loads(fa["extra"]["k_x2d"]) == 0.028
+    assert json.loads(fa["extra"]["k_x2d_profil"]) == 3
+
+    # andere Farbe derselben Linie einlegen -> gleiches Profil wird gewählt
+    clock["t"] = 70
+    await bridge.handle_scan("x2d", "BB02")
+    clock["t"] = 72
+    printer.report({"tray_exist_bits": "3"})
+    await _settle(bridge)
+    sel = [c["print"] for c in printer.sent if c.get("print", {}).get("command") == "extrusion_cali_sel"]
+    assert sel and (sel[-1]["tray_id"], sel[-1]["cali_idx"]) == (1, 3)
+    assert "k_x2d" not in fb["extra"]  # nicht kopiert, nur übernommen
+    assert any("K 0.028" in e["text"] and "gesetzt" in e["text"] for e in bridge.events)
+
+    st = await bridge.state()
+    inv = {s["id"]: s for s in st["inventory"]}
+    assert inv[11]["tuning"] == [{"label": "K x2d", "value": 0.028, "inherited": True}]
+
+
+async def test_k_change_right_after_insert_is_not_learned(env):
+    fake, bridge, printer, clock = env
+    fake.vendors.append(BAMBU_V)
+    fa = _fil(1, "Matte Charcoal")
+    fake.filaments.append(fa)
+    fake.spools = {10: {"id": 10, "location": "X2D AMS A1", "filament": fa, "extra": {}}}
+    printer.report({"ams": [{"id": "0", "tray": [{"id": "0", "cali_idx": -1, "k": 0.02}]}],
+                    "tray_exist_bits": "1"})
+    clock["t"] = 3  # Drucker wählt beim Einlegen selbst ein Profil
+    printer.report({"ams": [{"id": "0", "tray": [{"id": "0", "cali_idx": 5, "k": 0.031}]}]})
+    await _settle(bridge)
+    assert "k_x2d" not in fa["extra"]
+
+
+class FakeMoonraker:
+    def __init__(self):
+        self.gcode, self.active, self.pa = [], None, 0.045
+
+    def app(self):
+        a = web.Application()
+
+        async def spool_id(r):
+            self.active = (await r.json())["spool_id"]
+            return web.json_response({})
+
+        async def script(r):
+            self.gcode.append((await r.json())["script"])
+            return web.json_response({"result": "ok"})
+
+        async def query(r):
+            return web.json_response({"result": {"status": {"extruder": {"pressure_advance": self.pa}}}})
+
+        a.router.add_post("/server/spoolman/spool_id", spool_id)
+        a.router.add_post("/printer/gcode/script", script)
+        a.router.add_get("/printer/objects/query", query)
+        return a
+
+
+async def test_pressure_advance_learned_and_applied(aiohttp_server):
+    from bridge.moonraker import Moonraker
+    fake, mr_fake = FakeSpoolman(), FakeMoonraker()
+    sm_srv, mr_srv = await aiohttp_server(fake.app()), await aiohttp_server(mr_fake.app())
+    poly = {"id": 2, "name": "Polytera"}
+    fa, fb = _fil(1, "Matte Rot", vendor=poly), _fil(2, "Matte Blau", vendor=poly)
+    fake.filaments += [fa, fb]
+    fake.spools = {
+        10: {"id": 10, "location": "Lager", "filament": fa, "extra": {"nfc_id": json.dumps("AA01")}},
+        11: {"id": 11, "location": "Lager", "filament": fb, "extra": {"nfc_id": json.dumps("BB02")}},
+    }
+    cfg = Config(spoolman_url=str(sm_srv.make_url("")),
+                 printers={"SV08": PrinterCfg(name="SV08", type="moonraker", location="SV08",
+                                              url=str(mr_srv.make_url("")))},
+                 readers={"sv": "SV08"})
+    async with ClientSession() as session:
+        bridge = Bridge(cfg, Spoolman(cfg.spoolman_url, session))
+        assert bridge.filament_fields() == {"pa_sv08": ("Pressure Advance SV08", "float")}
+        bridge.add_moonraker(Moonraker("SV08", cfg.printers["SV08"].url, session))
+        await bridge.handle_scan("sv", "AA01")
+        assert mr_fake.active == 10 and mr_fake.gcode == []
+        await bridge.learn_pa("SV08")
+        assert json.loads(fa["extra"]["pa_sv08"]) == 0.045
+        await bridge.handle_scan("sv", "BB02")
+        assert mr_fake.active == 11
+        assert mr_fake.gcode == ["SET_PRESSURE_ADVANCE ADVANCE=0.0450"]
