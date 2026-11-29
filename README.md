@@ -114,7 +114,7 @@ services:
 
 ### 3.4 Prüfen
 
-- **Logs** der App: Die erste Zeile zeigt die Version (`spool-bridge 0.6.2`). Bei Bambu-Druckern folgt `x2d: verbunden mit …`.
+- **Logs** der App: Die erste Zeile zeigt die Version (`spool-bridge 0.7.1`). Bei Bambu-Druckern folgt `x2d: verbunden mit …`.
 - **Statusseite:** `http://<NAS-IP>:8099`. Der X2D erscheint mit grünem Punkt und seinen AMS-Slots.
 - **Spoolman:** Unter *Einstellungen → Extra-Felder* hat die Bridge diese Felder angelegt:
   - bei der Spule: **NFC Tag**, **Bambu Spulen-UUID**, **Stammplatz**
@@ -300,7 +300,7 @@ Die Bridge setzt die aktive Spule über `POST /server/spoolman/spool_id`, sobald
 Spoolman kann Filamente aus der Community-Datenbank **SpoolmanDB** übernehmen, mit Name, Farbe, Dichte, Gewicht und **Leergewicht der Spule**. Beim Anlegen eines Filaments in Spoolman wählst du dafür «Aus externer Datenbank importieren».
 
 Spulen musst du dann nicht von Hand anlegen:
-- **Fremdspule mit Sticker:** Beim ersten Scan erscheint auf der Statusseite «Neuer Tag erkannt». Unter **«Neue Spule anlegen aus Filament»** wählst du das Filament und klickst auf **Verknüpfen**. Die Bridge legt die Spule an, hängt den Tag an und übernimmt gleich das Restgewicht, falls die Spule auf der Waage lag.
+- **Fremdspule mit Sticker:** Beim ersten Scan erscheint auf der Statusseite «Neuer Tag erkannt». Ins Suchfeld tippst du ein paar Wörter, z. B. `bambu pla matte`. Alle Wörter müssen vorkommen, die Reihenfolge ist egal. Unter **«Neue Spule anlegen aus Filament»** wählst du das Filament (Maus oder Pfeiltasten + Enter) und klickst auf **Verknüpfen**. Die Bridge legt die Spule an, hängt den Tag an und übernimmt gleich das Restgewicht, falls die Spule auf der Waage lag.
 - **Bambu-Spule:** einfach ins AMS stecken (Abschnitt 9). Die Bridge sucht unter «Bambu Lab» das passende Filament: gleiches Material, Produktlinie im Namen (z. B. «Matte»), ähnlichste Farbe. Nur wenn nichts passt, legt sie ein neues an. Im Bambuddy-Modus übernimmt Bambuddy das (Abschnitt 8).
 
 **Jede Rolle bekommt ihren eigenen Sticker.** Hast du z. B. 10 Rollen desselben Filaments, sind das in Spoolman **1 Filament und 10 Spulen**. Nur so stimmt das Restgewicht pro Rolle. Den Sticker klebst du am besten erst auf, wenn du die Rolle auspackst.
@@ -310,7 +310,7 @@ Spulen musst du dann nicht von Hand anlegen:
 1. In Spoolman **Hersteller und Filament** anlegen. Die Felder **Material**, **Farbe** und **Extruder-Temperatur** nutzt die Bridge für die AMS-Einstellung.
 2. **Spule** anlegen.
 3. Den **Sticker** auf die Aussenseite der Flanke kleben.
-4. Die Spule an den Leser halten. Auf der Statusseite (`:8099`) erscheint *Neuer Tag erkannt*. Unter **«Bestehende Spule»** die Spule wählen und **Verknüpfen** klicken. Die Bridge behandelt das wie einen Scan, die Spule ist also direkt bereit zum Einstecken.
+4. Die Spule an den Leser halten. Auf der Statusseite (`:8099`) erscheint *Neuer Tag erkannt*. Im Suchfeld die Spule suchen, unter **«Bestehende Spule»** wählen und **Verknüpfen** klicken. Die Bridge behandelt das wie einen Scan, die Spule ist also direkt bereit zum Einstecken.
 
 ### 7.3 Wo der Tag gespeichert wird
 

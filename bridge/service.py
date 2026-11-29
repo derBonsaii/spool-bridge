@@ -607,9 +607,11 @@ class Bridge:
                                 key=lambda x: (x["location"].lower(), x["label"].lower())),
             "events": list(self.events),
             "unknown": self.unknown,
-            "filaments": sorted(({"id": f["id"], "label": filament_label(f)}
+            "filaments": sorted(({"id": f["id"], "label": filament_label(f),
+                                  "color": f.get("color_hex")}
                                  for f in (filaments if self.unknown else [])),
                                 key=lambda x: x["label"].lower()),
-            "spools": sorted(({"id": s["id"], "label": spool_choice_label(s)} for s in spools),
+            "spools": sorted(({"id": s["id"], "label": spool_choice_label(s),
+                               "color": (s.get("filament") or {}).get("color_hex")} for s in spools),
                              key=lambda x: x["label"].lower()),
         }

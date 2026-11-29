@@ -46,13 +46,27 @@
   .slot .n { font-size:12px; color:var(--mute); display:flex; justify-content:space-between; }
   .slot .assign { margin-top:6px; display:none; gap:4px; }
   .slot:hover .assign, .slot:focus-within .assign { display:flex; }
-  .slot .assign select { flex:1; min-width:0; font-size:12px; padding:3px; }
   .slot .assign button { font-size:12px; padding:3px 8px; }
   .armed { background:color-mix(in srgb, var(--acc) 12%, transparent); border:1px solid var(--acc); padding:8px 10px; border-radius:8px; margin-bottom:10px; }
 
+  /* Suchauswahl */
+  .pick { position:relative; flex:1; min-width:0; }
+  .pick input { width:100%; box-sizing:border-box; }
+  .pick ul { position:absolute; z-index:20; left:0; right:0; top:100%; margin:2px 0 0; padding:4px 0; list-style:none;
+    background:var(--card); border:1px solid var(--line); border-radius:8px; max-height:320px; overflow:auto;
+    box-shadow:0 6px 20px rgba(0,0,0,.18); display:none; }
+  .pick.open ul { display:block; }
+  .pick li { padding:6px 10px; display:flex; gap:8px; align-items:center; cursor:pointer; font-size:14px; }
+  .pick li.grp { font-size:11px; color:var(--mute); font-weight:600; text-transform:uppercase; letter-spacing:.4px; cursor:default; padding:8px 10px 3px; }
+  .pick li.act { background:color-mix(in srgb, var(--acc) 15%, transparent); }
+  .pick li.none { color:var(--mute); cursor:default; }
+  .pick mark { background:none; color:var(--acc); font-weight:600; }
+  .linkrow { display:flex; gap:8px; align-items:flex-start; }
+  .slot .assign .pick input { font-size:12px; padding:3px 6px; }
+  .slot .assign .pick ul { min-width:260px; }
+
   /* Neuer Tag */
   .unknown { border-color:var(--warn); background:color-mix(in srgb, var(--warn) 7%, var(--card)); }
-  .unknown select { max-width:100%; }
 
   /* Lager */
   .invtools { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:10px; }
@@ -129,6 +143,66 @@ function level(rem, total) {
   return {pct, cls: pct <= 5 ? "empty" : pct <= 20 ? "low" : ""};
 }
 
+/* ---------- Suchauswahl ----------
+   Ersetzt lange Dropdowns: Mehrere Wörter in beliebiger Reihenfolge, alle müssen vorkommen
+   ("bambu pla" findet "PLA Matte Charcoal (Bambu Lab)"). Pfeiltasten + Enter, Esc schliesst. */
+const norm = (t) => (t || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+function hl(label, words) {
+  let out = esc(label);
+  for (const w of words) {
+    if (!w) continue;
+    const re = new RegExp("(" + w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + ")", "ig");
+    out = out.replace(re, "<mark>$1</mark>");
+  }
+  return out;
+}
+function makePicker(el, groups, placeholder, onChange) {
+  // groups: [{label, items:[{value, label, color}]}]
+  el.classList.add("pick");
+  el.innerHTML = `<input type="search" autocomplete="off" placeholder="${esc(placeholder)}"><ul></ul>`;
+  const input = el.querySelector("input"), ul = el.querySelector("ul");
+  let flat = [], act = -1, value = "";
+  const all = groups.flatMap(g => g.items.map(it => ({...it, hay: norm(it.label + " " + g.label)})));
+  const total = all.length;
+  function draw() {
+    const words = norm(input.value).split(/\s+/).filter(Boolean);
+    let html = ""; flat = [];
+    for (const g of groups) {
+      const hits = g.items.filter(it => { const h = norm(it.label); return words.every(w => h.includes(w)); });
+      if (!hits.length) continue;
+      if (groups.length > 1) html += `<li class="grp">${esc(g.label)} · ${hits.length}</li>`;
+      for (const it of hits.slice(0, 200)) {
+        html += `<li data-i="${flat.length}">${sw(it.color)}<span>${hl(it.label, input.value.split(/\s+/))}</span></li>`;
+        flat.push(it);
+      }
+    }
+    if (!flat.length) html = `<li class="none">Nichts gefunden${total ? "" : " – Liste ist leer"}</li>`;
+    ul.innerHTML = html;
+    act = flat.length === 1 ? 0 : Math.min(act, flat.length - 1);
+    mark();
+  }
+  function mark() {
+    ul.querySelectorAll("li[data-i]").forEach(li => li.classList.toggle("act", Number(li.dataset.i) === act));
+    const a = ul.querySelector("li.act"); if (a) a.scrollIntoView({block:"nearest"});
+  }
+  function choose(i) {
+    const it = flat[i]; if (!it) return;
+    value = it.value; input.value = it.label; el.classList.remove("open");
+    onChange && onChange(value, it);
+  }
+  input.addEventListener("focus", () => { input.select(); el.classList.add("open"); draw(); });
+  input.addEventListener("input", () => { value = ""; act = -1; el.classList.add("open"); draw(); onChange && onChange("", null); });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown") { e.preventDefault(); el.classList.add("open"); act = Math.min(act + 1, flat.length - 1); mark(); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); act = Math.max(act - 1, 0); mark(); }
+    else if (e.key === "Enter") { e.preventDefault(); if (act >= 0) choose(act); else if (value) el.dispatchEvent(new CustomEvent("pick-submit")); }
+    else if (e.key === "Escape") { el.classList.remove("open"); }
+  });
+  ul.addEventListener("mousedown", (e) => { const li = e.target.closest("li[data-i]"); if (li) { e.preventDefault(); choose(Number(li.dataset.i)); } });
+  input.addEventListener("blur", () => setTimeout(() => el.classList.remove("open"), 120));
+  return { get value() { return value; }, focus() { input.focus(); } };
+}
+
 /* ---------- Neuer Tag ---------- */
 function renderUnknown(st) {
   const u = st.unknown;
@@ -137,12 +211,15 @@ function renderUnknown(st) {
   if (!u) { el.innerHTML = ""; return; }
   el.innerHTML = `<div class="card unknown"><h2><span class="dot" style="background:var(--warn)"></span>Neuer Tag erkannt</h2>
     <p style="margin:0 0 10px">Tag <b>${esc(u.uid)}</b> (Leser ${esc(u.reader)}${u.weight ? `, ${fmtG(u.weight)} g` : ""}) ist noch keiner Spule zugeordnet.</p>
-    <select id="linkSel"><option value="">Spule oder Filament wählen …</option>
-      <optgroup label="Neue Spule anlegen aus Filament">${(st.filaments||[]).map(f => `<option value="f:${f.id}">${esc(f.label)}</option>`).join("")}</optgroup>
-      <optgroup label="Bestehende Spule">${st.spools.map(s => `<option value="s:${s.id}">${esc(s.label)}</option>`).join("")}</optgroup>
-    </select> <button class="primary" id="linkBtn">Verknüpfen</button></div>`;
+    <div class="linkrow"><div id="linkPick"></div> <button class="primary" id="linkBtn" disabled>Verknüpfen</button></div>
+    <div class="mute small" style="margin-top:6px">Suchen, z. B. <i>bambu pla matte</i> – alle Wörter müssen vorkommen, Reihenfolge egal.</div></div>`;
+  const pick = makePicker($("#linkPick"), [
+    {label: "Neue Spule anlegen aus Filament", items: (st.filaments||[]).map(f => ({value:`f:${f.id}`, label:f.label, color:f.color}))},
+    {label: "Bestehende Spule", items: st.spools.map(s => ({value:`s:${s.id}`, label:s.label, color:s.color}))},
+  ], "Filament oder Spule suchen …", (v) => { $("#linkBtn").disabled = !v; });
+  $("#linkPick").addEventListener("pick-submit", () => $("#linkBtn").click());
   $("#linkBtn").onclick = async () => {
-    const v = $("#linkSel").value; if (!v) return;
+    const v = pick.value; if (!v) return;
     const [kind, id] = v.split(":");
     busy = true;
     await post("/api/link", kind === "f" ? {uid:u.uid, filament_id:Number(id)} : {uid:u.uid, spool_id:Number(id)});
@@ -226,7 +303,6 @@ function tuningHtml(sp) {
 function renderPrinters(st) {
   if (!changed("printers", [st.printers, st.spools])) return;
   if (document.activeElement && document.activeElement.closest && document.activeElement.closest(".assign")) { sig.printers = null; return; }
-  const spoolOpts = '<option value="">Spule wählen …</option>' + st.spools.map(s => `<option value="${s.id}">${esc(s.label)}</option>`).join("");
   $("#printers").innerHTML = st.printers.map(p => {
     const dot = `<span class="dot" style="background:${p.connected ? "var(--ok)" : "var(--err)"}"></span>`;
     if (p.type === "moonraker") {
@@ -241,7 +317,7 @@ function renderPrinters(st) {
           ? `<div style="display:flex;gap:6px;align-items:flex-start;margin-top:2px">${sw(s.color)}<span>${esc(s.spool || s.type || "?")}</span></div>
              ${s.k !== null && s.k !== undefined ? `<div class="mute small">K ${Number(s.k).toFixed(3)}</div>` : ""}
              ${s.spool ? "" : '<div class="mute small">nicht in Spoolman zugeordnet</div>'}
-             <div class="assign"><select data-p="${esc(p.name)}" data-a="${s.ams_id}" data-s="${s.slot}">${spoolOpts}</select><button>Setzen</button></div>`
+             <div class="assign" data-p="${esc(p.name)}" data-a="${s.ams_id}" data-s="${s.slot}"><div></div><button disabled>Setzen</button></div>`
           : '<div class="mute">–</div>'}</div>`).join("");
     return `<section class="card"><h2>${dot}${esc(p.name)} <span class="mute small">${p.connected ? "verbunden" : "nicht verbunden"}</span></h2>${armed}
       <div class="slots">${slots || '<span class="mute">Noch keine AMS-Daten</span>'}</div></section>`;
@@ -249,11 +325,17 @@ function renderPrinters(st) {
   document.querySelectorAll("[data-pa]").forEach(b => b.onclick = async () => {
     b.disabled = true; await post("/api/learn_pa", {printer:b.dataset.pa}); b.disabled = false; refresh();
   });
-  document.querySelectorAll(".assign button").forEach(b => b.onclick = async () => {
-    const sel = b.previousElementSibling; if (!sel.value) return;
-    busy = true;
-    await post("/api/assign", {printer:sel.dataset.p, ams_id:Number(sel.dataset.a), slot:Number(sel.dataset.s), spool_id:Number(sel.value)});
-    busy = false; sig.printers = null; refresh();
+  const spoolItems = [{label: "Spulen", items: st.spools.map(s => ({value:String(s.id), label:s.label, color:s.color}))}];
+  document.querySelectorAll(".slot .assign").forEach(box => {
+    const b = box.querySelector("button");
+    const pick = makePicker(box.firstElementChild, spoolItems, "Spule suchen …", (v) => { b.disabled = !v; });
+    box.firstElementChild.addEventListener("pick-submit", () => b.click());
+    b.onclick = async () => {
+      if (!pick.value) return;
+      busy = true;
+      await post("/api/assign", {printer:box.dataset.p, ams_id:Number(box.dataset.a), slot:Number(box.dataset.s), spool_id:Number(pick.value)});
+      busy = false; sig.printers = null; refresh();
+    };
   });
 }
 
