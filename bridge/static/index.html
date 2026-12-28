@@ -314,7 +314,7 @@ async function assignTool(printer, tool, spoolId) {
   let r;
   try { r = await post("/api/assign_tool", {printer, tool:Number(tool), spool_id:Number(spoolId)}); }
   catch (e) { r = {message: "Bridge nicht erreichbar"}; }
-  toolError = r.result === "assigned" ? "" : (r.message || "Zuweisung fehlgeschlagen");
+  toolError = ["assigned", "pending"].includes(r.result) ? "" : (r.message || "Zuweisung fehlgeschlagen");
   if (document.activeElement) document.activeElement.blur();  // sonst hält der Fokus die alte Kachel fest
   busy = false; sig.ready = sig.printers = null; refresh();
 }
@@ -326,8 +326,9 @@ function renderReady(st) {
   $("#ready").innerHTML = !r ? "" : `<section class="card ready">
     <h2>${sw(r.color)}${esc(r.label)} – wohin?</h2>
     ${klipper.map(p => `<div class="mute small">${esc(p.name)}${p.connected ? "" : " · nicht erreichbar"}</div>
-      <div class="toolbtns" style="margin-top:4px">${p.tools.map(t => `<button data-tool="${t.tool}" data-p="${esc(p.name)}" ${p.connected ? "" : "disabled"}>
+      <div class="toolbtns" style="margin-top:4px">${p.tools.map(t => `<button data-tool="${t.tool}" data-p="${esc(p.name)}" ${p.connected && !p.pending ? "" : "disabled"}>
         <b>In T${t.tool}</b><span class="mute small">${t.spool_id ? "ersetzt " + esc(t.spool || "Spule " + t.spool_id) : "leer"}</span></button>`).join("")}</div>`).join("")}
+    ${klipper.filter(p => p.pending).map(p => `<div style="margin-top:8px">Wird in <b>T${p.pending.tool}</b> eingetragen, sobald der ${esc(p.name)} sein laufendes Makro beendet hat. Du musst nichts weiter tun.</div>`).join("")}
     ${toolError ? `<div class="error" style="margin-top:8px">${esc(toolError)}</div>` : ""}</section>`;
   document.querySelectorAll("#ready [data-tool]").forEach(b => b.onclick = () => assignTool(b.dataset.p, b.dataset.tool, r.id));
 }

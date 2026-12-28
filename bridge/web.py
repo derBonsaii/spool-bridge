@@ -90,7 +90,7 @@ def make_app(bridge: Bridge) -> web.Application:
         if printer not in bridge.moonraker:
             return web.json_response({"result": "error", "message": "kein Klipper-Drucker"}, status=400)
         try:
-            return web.json_response(await bridge.assign_tool(printer, tool, spool_id))
+            return web.json_response(await bridge.request_tool(printer, tool, spool_id))
         except (ValueError, RuntimeError, ClientError, TimeoutError) as e:
             msg = str(e) or "Drucker antwortet nicht"
             bridge.event("warn", f"{printer} T{tool}: {msg}")

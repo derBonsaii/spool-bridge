@@ -778,7 +778,7 @@ class FakeIndx(FakeMoonraker):
     def __init__(self):
         super().__init__()
         self.vars = {"tool_count": 4, "active_tool": 0, "t0_spool": 6, "t1_spool": 7}
-        self.idle, self.ignore = "Idle", False
+        self.ignore, self.gate = False, None
 
     def app(self):
         a = web.Application()
@@ -786,13 +786,15 @@ class FakeIndx(FakeMoonraker):
         async def script(r):
             line = (await r.json())["script"]
             self.gcode.append(line)
+            if self.gate:
+                await self.gate.wait()
             args = dict(p.split("=") for p in line.split()[1:])
             if not self.ignore:
                 self.vars[f"t{args['TOOL']}_spool"] = int(args["ID"])
             return web.json_response({"result": "ok"})
 
         async def query(r):
-            objs = {"save_variables": {"variables": self.vars}, "idle_timeout": {"state": self.idle}}
+            objs = {"save_variables": {"variables": self.vars}}
             return web.json_response({"result": {"status": {k: objs[k] for k in r.query if k in objs}}})
 
         a.router.add_post("/printer/gcode/script", script)
@@ -859,14 +861,30 @@ async def test_tool_assign_refused(indx, aiohttp_client):
 
     status, msg = await post(4)
     assert status == 400 and "kein Werkzeug T4" in msg
-    mr.idle = "Printing"
-    status, msg = await post(2)
-    assert status == 400 and "arbeitet gerade" in msg and mr.gcode == []
-    mr.idle, mr.ignore = "Idle", True
+    mr.ignore = True
     status, msg = await post(2)
     assert status == 400 and "nicht übernommen" in msg
     assert fake.spools[1]["location"] == "Lager"
-    assert bridge.ready and bridge.detectors["x2d"].armed_spool == 1  # Zuweisung bleibt offen
+    assert bridge.ready and not bridge.tool_pending  # Knöpfe bleiben für einen neuen Versuch
+
+
+async def test_tool_assign_waits_for_running_macro(indx, aiohttp_client):
+    fake, bridge, printer, clock, mr = indx
+    await bridge.handle_scan("x2d", "04A1B2C3")
+    client = await aiohttp_client(make_app(bridge))
+    bridge.TOOL_WAIT, mr.gate = 0.1, asyncio.Event()  # Klipper hält den Befehl zurück
+    body = {"printer": "sv08", "tool": 2, "spool_id": 1}
+    r = await client.post("/api/assign_tool", json=body)
+    assert r.status == 200 and (await r.json())["result"] == "pending"
+    st = await (await client.get("/api/state")).json()
+    assert next(p for p in st["printers"] if p["name"] == "sv08")["pending"] == {"tool": 2, "spool_id": 1}
+    assert (await client.post("/api/assign_tool", json=body)).status == 400  # kein zweites Mal
+    printer.report({"tray_exist_bits": "4"})  # die Rolle landet inzwischen nicht im AMS
+
+    mr.gate.set()
+    await _settle(bridge)
+    assert mr.vars["t2_spool"] == 1 and fake.spools[1]["location"] == "SV08 T2"
+    assert not bridge.tool_pending and bridge.ready is None
 
 
 async def test_ready_spool_expires_and_offline_printer(indx):
