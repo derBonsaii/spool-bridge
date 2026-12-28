@@ -10,6 +10,7 @@ from bridge.detector import SlotDetector
 from bridge.filament import base_material, tray_setting
 from bridge.service import Bridge
 from bridge.spoolman import Spoolman, normalize_uid
+from bridge.web import make_app
 
 
 # ---------------------------------------------------------------- Detector
@@ -768,3 +769,113 @@ async def test_pressure_advance_learned_and_applied(aiohttp_server):
         await bridge.handle_scan("sv", "BB02")
         assert mr_fake.active == 11
         assert mr_fake.gcode == ["SET_PRESSURE_ADVANCE ADVANCE=0.0450"]
+
+
+# ---------------------------------------------------------------- SV08 mit Werkzeugwechsler (INDX)
+class FakeIndx(FakeMoonraker):
+    """Moonraker mit INDX: Zuordnung in save_variables, gesetzt über INDX_SET_SPOOL."""
+
+    def __init__(self):
+        super().__init__()
+        self.vars = {"tool_count": 4, "active_tool": 0, "t0_spool": 6, "t1_spool": 7}
+        self.idle, self.ignore = "Idle", False
+
+    def app(self):
+        a = web.Application()
+
+        async def script(r):
+            line = (await r.json())["script"]
+            self.gcode.append(line)
+            args = dict(p.split("=") for p in line.split()[1:])
+            if not self.ignore:
+                self.vars[f"t{args['TOOL']}_spool"] = int(args["ID"])
+            return web.json_response({"result": "ok"})
+
+        async def query(r):
+            objs = {"save_variables": {"variables": self.vars}, "idle_timeout": {"state": self.idle}}
+            return web.json_response({"result": {"status": {k: objs[k] for k in r.query if k in objs}}})
+
+        a.router.add_post("/printer/gcode/script", script)
+        a.router.add_get("/printer/objects/query", query)
+        return a
+
+
+@pytest.fixture
+async def indx(env, aiohttp_server):
+    from bridge.moonraker import Moonraker
+    fake, bridge, printer, clock = env
+    mr = FakeIndx()
+    server = await aiohttp_server(mr.app())
+    bridge.cfg.printers["sv08"] = PrinterCfg(name="sv08", type="moonraker", location="SV08")
+    bridge.add_moonraker(Moonraker("sv08", str(server.make_url("")), bridge.spoolman.http))
+    printer.report({"ams": [{"id": "0", "tray": [{"id": str(i)} for i in range(4)]}],
+                    "tray_exist_bits": "0"})
+    return fake, bridge, printer, clock, mr
+
+
+async def test_tool_assign_after_weighing_stops_ams_wait(indx, aiohttp_client):
+    fake, bridge, printer, clock, mr = indx
+    fake.spools[1]["filament"]["spool_weight"] = 200
+    assert (await bridge.handle_scan("x2d", "04A1B2C3", weight=800))["result"] == "armed"
+    client = await aiohttp_client(make_app(bridge))
+    await client.get("/api/state")
+    await _settle(bridge)
+    st = await (await client.get("/api/state")).json()
+    assert st["ready"]["id"] == 1
+    sv = next(p for p in st["printers"] if p["name"] == "sv08")
+    assert sv["connected"] and [(t["tool"], t["spool_id"]) for t in sv["tools"]] == [
+        (0, 6), (1, 7), (2, None), (3, None)]
+
+    r = await client.post("/api/assign_tool", json={"printer": "sv08", "tool": 2, "spool_id": 1})
+    assert r.status == 200 and mr.gcode == ["INDX_SET_SPOOL TOOL=2 ID=1"]
+    assert fake.spools[1]["location"] == "SV08 T2"
+    st = await (await client.get("/api/state")).json()
+    assert st["ready"] is None
+
+    # Danach etwas ins AMS stecken: die Rolle darf dort nicht landen
+    printer.report({"tray_exist_bits": "4"})
+    await _settle(bridge)
+    assert fake.spools[1]["location"] == "SV08 T2"
+
+
+async def test_tool_assign_moves_spool_between_tools(indx):
+    fake, bridge, printer, clock, mr = indx
+    await bridge.assign_tool("sv08", 2, 1)
+    await bridge.assign_tool("sv08", 3, 1)
+    assert (mr.vars["t2_spool"], mr.vars["t3_spool"]) == (0, 1)
+    assert fake.spools[1]["location"] == "SV08 T3"
+    await bridge.assign_tool("sv08", 3, 2)  # andere Rolle im selben Werkzeug
+    assert fake.spools[1]["location"] == "Lager" and fake.spools[2]["location"] == "SV08 T3"
+
+
+async def test_tool_assign_refused(indx, aiohttp_client):
+    fake, bridge, printer, clock, mr = indx
+    await bridge.handle_scan("x2d", "04A1B2C3")
+    client = await aiohttp_client(make_app(bridge))
+
+    async def post(tool):
+        r = await client.post("/api/assign_tool", json={"printer": "sv08", "tool": tool, "spool_id": 1})
+        return r.status, (await r.json())["message"]
+
+    status, msg = await post(4)
+    assert status == 400 and "kein Werkzeug T4" in msg
+    mr.idle = "Printing"
+    status, msg = await post(2)
+    assert status == 400 and "arbeitet gerade" in msg and mr.gcode == []
+    mr.idle, mr.ignore = "Idle", True
+    status, msg = await post(2)
+    assert status == 400 and "nicht übernommen" in msg
+    assert fake.spools[1]["location"] == "Lager"
+    assert bridge.ready and bridge.detectors["x2d"].armed_spool == 1  # Zuweisung bleibt offen
+
+
+async def test_ready_spool_expires_and_offline_printer(indx):
+    fake, bridge, printer, clock, mr = indx
+    await bridge.handle_scan("x2d", "04A1B2C3")
+    bridge.moonraker["sv08"].url = "http://127.0.0.1:1"
+    await bridge.state()
+    await _settle(bridge)
+    clock["t"] = bridge.READY_SECONDS + 1
+    st = await bridge.state()
+    assert st["ready"] is None
+    assert not next(p for p in st["printers"] if p["name"] == "sv08")["connected"]

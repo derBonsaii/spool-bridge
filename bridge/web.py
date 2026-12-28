@@ -7,7 +7,7 @@ from pathlib import Path
 import functools
 import json
 
-from aiohttp import web
+from aiohttp import ClientError, web
 
 # Umlaute unverändert senden (Display am Leser)
 _dumps = functools.partial(json.dumps, ensure_ascii=False)
@@ -80,6 +80,22 @@ def make_app(bridge: Bridge) -> web.Application:
         await bridge.assign_bambu(printer, slot, spool)
         return web.json_response({"result": "assigned"})
 
+    async def assign_tool(request):
+        data = await request.json()
+        try:
+            printer, tool, spool_id = str(data["printer"]), int(data["tool"]), int(data["spool_id"])
+        except (KeyError, TypeError, ValueError):
+            return web.json_response({"result": "error", "message": "printer, tool und spool_id nötig"},
+                                     status=400)
+        if printer not in bridge.moonraker:
+            return web.json_response({"result": "error", "message": "kein Klipper-Drucker"}, status=400)
+        try:
+            return web.json_response(await bridge.assign_tool(printer, tool, spool_id))
+        except (ValueError, RuntimeError, ClientError, TimeoutError) as e:
+            msg = str(e) or "Drucker antwortet nicht"
+            bridge.event("warn", f"{printer} T{tool}: {msg}")
+            return web.json_response({"result": "error", "message": msg}, status=400)
+
     async def learn_pa(request):
         data = await request.json()
         printer = str(data.get("printer", ""))
@@ -114,6 +130,7 @@ def make_app(bridge: Bridge) -> web.Application:
     app.router.add_post("/api/weight", weight)
     app.router.add_post("/api/scale", scale_cmd)
     app.router.add_post("/api/assign", assign)
+    app.router.add_post("/api/assign_tool", assign_tool)
     app.router.add_post("/api/learn_pa", learn_pa)
     app.router.add_get("/health", health)
     app.router.add_get("/api/debug", debug)

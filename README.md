@@ -114,7 +114,7 @@ services:
 
 ### 3.4 Prüfen
 
-- **Logs** der App: Die erste Zeile zeigt die Version (`spool-bridge 0.7.1`). Bei Bambu-Druckern folgt `x2d: verbunden mit …`.
+- **Logs** der App: Die erste Zeile zeigt die Version (`spool-bridge 0.8.0`). Bei Bambu-Druckern folgt `x2d: verbunden mit …`.
 - **Statusseite:** `http://<NAS-IP>:8099`. Der X2D erscheint mit grünem Punkt und seinen AMS-Slots.
 - **Spoolman:** Unter *Einstellungen → Extra-Felder* hat die Bridge diese Felder angelegt:
   - bei der Spule: **NFC Tag**, **Bambu Spulen-UUID**, **Stammplatz**
@@ -397,11 +397,15 @@ Nimmst du eine Spule aus dem AMS, stellt die Bridge sie in Spoolman an ihren **S
 
 ### SV08
 
-Spule scannen oder auf die Waage legen, fertig.
+Spule am SV08-Leser scannen, fertig.
+
+**Mit Werkzeugwechsler (INDX):** Spule wiegen und auf der Statusseite auf **In T0**, **In T1** … tippen. Die Bridge trägt sie mit `INDX_SET_SPOOL` beim Werkzeug ein, setzt den Lagerort auf z. B. `SV08 T2` und wartet nicht mehr auf einen AMS-Slot. Die Knöpfe bleiben nach dem Wiegen 15 Minuten stehen. Steckte die Rolle schon in einem anderen Werkzeug, wird sie dort ausgetragen. Während der Drucker druckt oder sich bewegt, lehnt die Bridge die Zuweisung ab, in einer Druckpause geht sie.
+
+Die Anzahl der Werkzeuge liest die Bridge aus dem Drucker. Damit der Verbrauch abgezogen wird, muss in INDX `spool_sync` auf `spoolman` stehen.
 
 ### Manuell korrigieren
 
-Auf der Statusseite mit der Maus über einen belegten Slot fahren, eine Spule wählen und **Setzen** klicken.
+Auf der Statusseite mit der Maus über einen belegten Slot oder ein Werkzeug des SV08 fahren, eine Spule wählen und **Setzen** klicken. Am Handy ist die Auswahl immer sichtbar.
 
 ---
 
@@ -521,6 +525,7 @@ Nach Änderungen die App in TrueNAS neu starten.
 | `/api/debug` | Rohdaten der AMS-Meldungen (letzte 5) |
 | `POST /api/scan` | Scan vom Leser: `{"reader", "uid", "weight"}` |
 | `POST /api/weight` | laufende Meldung der Waage: `{"reader", "uid", "weight"}`. Antwort enthält Befehle (`tare`, `cal:<g>`) |
+| `POST /api/assign_tool` | Spule einem SV08-Werkzeug zuweisen: `{"printer", "tool", "spool_id"}` |
 | `POST /api/scale` | Befehl an die Waage: `{"reader", "cmd": "tare"}` oder `{"reader", "cmd": "calibrate", "grams": 1250}` |
 
 ---
@@ -530,7 +535,7 @@ Nach Änderungen die App in TrueNAS neu starten.
 - **Automatische Slot-Erkennung nur für AMS-Slots** (AMS / AMS 2 Pro, über die Belegungsbits des Druckers). Die externe Spule zeigt die Bridge noch nicht an. AMS HT ist nicht getestet.
 - **K-Profil-Befehl am X2D:** `extrusion_cali_get` / `extrusion_cali_sel` sind nach dem Format der übrigen Bambu-Drucker gebaut und am X2D noch zu bestätigen. Die Bridge prüft nach jedem Setzen die Rückmeldung und warnt, wenn sie ausbleibt. Neue K-Profile legt die Bridge nicht selbst im Drucker an.
 - **Slot-Befehl am X2D:** `ams_filament_setting` wird mit `ams_id`, `tray_id` und `slot_id` gesendet. Ob der X2D genau dieses Format annimmt, ist am Gerät noch zu bestätigen. Die Bridge liest nach jedem Setzen die Rückmeldung und warnt, wenn sie ausbleibt.
-- **SV08 mit mehreren Werkzeugen (INDX) oder Tradrack/Happy Hare** wird noch nicht unterstützt. Der SV08 bekommt eine aktive Spule.
+- **SV08 mit INDX:** Ein Scan am SV08-Leser setzt weiterhin nur die aktive Spule, nicht ein Werkzeug. Pressure Advance lernt und setzt die Bridge pro Werkzeug noch nicht. **Tradrack/Happy Hare** werden nicht unterstützt.
 
 ---
 
