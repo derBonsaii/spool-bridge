@@ -49,6 +49,12 @@
   .slot .assign button { font-size:12px; padding:3px 8px; }
   .armed { background:color-mix(in srgb, var(--acc) 12%, transparent); border:1px solid var(--acc); padding:8px 10px; border-radius:8px; margin-bottom:10px; }
 
+  .ready { border-color:var(--acc); background:color-mix(in srgb, var(--acc) 7%, var(--card)); }
+  .toolbtns { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
+  .toolbtns button { text-align:left; padding:10px 14px; min-width:120px; }
+  .toolbtns button b { display:block; }
+  @media (hover:none) { .slot .assign { display:flex; } }
+
   /* Suchauswahl */
   .pick { position:relative; flex:1; min-width:0; }
   .pick input { width:100%; box-sizing:border-box; }
@@ -97,6 +103,7 @@
   <div id="update"></div>
   <div id="unknown"></div>
   <div id="scales"></div>
+  <div id="ready"></div>
   <div id="printers"></div>
 
   <div class="grid2">
@@ -299,6 +306,32 @@ function tuningHtml(sp) {
   ).join(" &nbsp;·&nbsp; ") + `</div>`;
 }
 
+/* ---------- Gewogene Spule zuweisen ---------- */
+let toolError = "";
+async function assignTool(printer, tool, spoolId) {
+  busy = true;
+  document.querySelectorAll("[data-tool]").forEach(b => b.disabled = true);
+  let r;
+  try { r = await post("/api/assign_tool", {printer, tool:Number(tool), spool_id:Number(spoolId)}); }
+  catch (e) { r = {message: "Bridge nicht erreichbar"}; }
+  toolError = r.result === "assigned" ? "" : (r.message || "Zuweisung fehlgeschlagen");
+  if (document.activeElement) document.activeElement.blur();  // sonst hält der Fokus die alte Kachel fest
+  busy = false; sig.ready = sig.printers = null; refresh();
+}
+function renderReady(st) {
+  const klipper = st.printers.filter(p => p.type === "moonraker" && p.tools.length);
+  const r = klipper.length ? st.ready : null;
+  if (!r) toolError = "";
+  if (!changed("ready", r ? [r, toolError, klipper] : null)) return;
+  $("#ready").innerHTML = !r ? "" : `<section class="card ready">
+    <h2>${sw(r.color)}${esc(r.label)} – wohin?</h2>
+    ${klipper.map(p => `<div class="mute small">${esc(p.name)}${p.connected ? "" : " · nicht erreichbar"}</div>
+      <div class="toolbtns" style="margin-top:4px">${p.tools.map(t => `<button data-tool="${t.tool}" data-p="${esc(p.name)}" ${p.connected ? "" : "disabled"}>
+        <b>In T${t.tool}</b><span class="mute small">${t.spool_id ? "ersetzt " + esc(t.spool || "Spule " + t.spool_id) : "leer"}</span></button>`).join("")}</div>`).join("")}
+    ${toolError ? `<div class="error" style="margin-top:8px">${esc(toolError)}</div>` : ""}</section>`;
+  document.querySelectorAll("#ready [data-tool]").forEach(b => b.onclick = () => assignTool(b.dataset.p, b.dataset.tool, r.id));
+}
+
 /* ---------- Drucker ---------- */
 function renderPrinters(st) {
   if (!changed("printers", [st.printers, st.spools])) return;
@@ -306,7 +339,13 @@ function renderPrinters(st) {
   $("#printers").innerHTML = st.printers.map(p => {
     const dot = `<span class="dot" style="background:${p.connected ? "var(--ok)" : "var(--err)"}"></span>`;
     if (p.type === "moonraker") {
-      return `<section class="card"><h2>${dot}${esc(p.name)} <span class="mute small">Klipper</span></h2>
+      const head = `<h2>${dot}${esc(p.name)} <span class="mute small">Klipper · ${p.connected ? "verbunden" : "nicht verbunden"}</span></h2>`;
+      if (p.tools.length) return `<section class="card">${head}<div class="slots">${p.tools.map(t => `<div class="slot">
+          <div class="n"><span>T${t.tool}</span><span>${t.spool_id ? "#" + t.spool_id : "leer"}</span></div>
+          ${t.spool_id ? `<div style="display:flex;gap:6px;align-items:flex-start;margin-top:2px">${sw(t.color)}<span>${esc(t.spool || "nicht in Spoolman")}</span></div>
+            <div class="mute small">${fmtG(t.remaining)} g</div>` : '<div class="mute">–</div>'}
+          <div class="assign" data-p="${esc(p.name)}" data-t="${t.tool}"><div></div><button disabled>Setzen</button></div></div>`).join("")}</div></section>`;
+      return `<section class="card">${head}
         ${p.spool ? `Aktive Spule: <b>${esc(p.spool)}</b>
           <div style="margin-top:8px"><button data-pa="${esc(p.name)}" title="Liest den aktuell im Klipper gesetzten Pressure Advance und speichert ihn beim Filament dieser Spule">PA vom Drucker übernehmen</button></div>` : '<span class="mute">keine aktive Spule</span>'}</section>`;
     }
@@ -332,6 +371,7 @@ function renderPrinters(st) {
     box.firstElementChild.addEventListener("pick-submit", () => b.click());
     b.onclick = async () => {
       if (!pick.value) return;
+      if (box.dataset.t !== undefined) return assignTool(box.dataset.p, box.dataset.t, pick.value);
       busy = true;
       await post("/api/assign", {printer:box.dataset.p, ams_id:Number(box.dataset.a), slot:Number(box.dataset.s), spool_id:Number(pick.value)});
       busy = false; sig.printers = null; refresh();
@@ -381,7 +421,7 @@ async function refresh() {
         <span class="small">In TrueNAS bei der App <b>spoolbridge</b> auf <b>Stop</b> und dann <b>Start</b> klicken.
         Damit das neue Image geladen wird, muss in der App-YAML <code>pull_policy: always</code> stehen.</span></div>` : "";
     }
-    renderUnknown(state); renderScales(state); renderPrinters(state); renderInventory(state); renderEvents(state);
+    renderUnknown(state); renderScales(state); renderReady(state); renderPrinters(state); renderInventory(state); renderEvents(state);
   } catch (e) { /* Bridge kurz nicht erreichbar */ }
 }
 $("#q").addEventListener("input", () => state && renderInventory(state));

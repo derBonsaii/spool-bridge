@@ -98,8 +98,14 @@ class Bridge:
         self.scales: dict[str, ScaleState] = {}
         self.updates = None  # UpdateChecker, falls aktiv
         self._k_seen: dict[tuple, tuple] = {}   # (drucker, slot) -> (cali_idx, k) zuletzt gemeldet
+        self.ready: Optional[dict] = None  # zuletzt gewogene Spule, die noch keinen Platz hat: {spool_id, t}
+        self._mr_state: dict[str, dict] = {}    # Klipper-Drucker -> {"t", "connected", "tools"}
+        self._mr_busy: set = set()              # laufende Abfragen
+        self._tool_lock = asyncio.Lock()
         self._k_quiet: dict[tuple, float] = {}  # (drucker, slot) -> bis dann nichts lernen
 
+    READY_SECONDS = 900.0  # so lange bietet die Statusseite die gewogene Spule zum Zuweisen an
+    MR_POLL = 5.0          # s zwischen zwei Abfragen der Klipper-Werkzeuge
     K_QUIET = 20.0  # s nach Einlegen/Setzen: K-Änderungen kommen von uns/dem Drucker, nicht vom Nutzer
 
     def filament_fields(self) -> dict:
@@ -195,6 +201,7 @@ class Bridge:
             remaining = await self._apply_weight(spool, weight)
             scale.last_applied[uid] = weight
         info = display_fields(spool, remaining)
+        self.ready = {"spool_id": spool["id"], "t": self.clock()}
         if not printer:
             return {"result": "weighed", "spool": label, **info}
         if printer in self.moonraker:
@@ -310,6 +317,55 @@ class Bridge:
             await mr.set_pressure_advance(pa)
             via = f" (übernommen von {spool_label({'filament': src})})" if src else ""
             self.event("ok", f"{printer}: Pressure Advance {pa:.4f}{via} gesetzt")
+
+    async def refresh_moonraker(self, printer: str) -> None:
+        """Erreichbarkeit und Werkzeuge eines Klipper-Druckers für die Statusseite holen."""
+        if printer in self._mr_busy:
+            return
+        self._mr_busy.add(printer)
+        try:
+            tools = await self.moonraker[printer].tools()
+            self._mr_state[printer] = {"t": self.clock(), "connected": True, "tools": tools}
+        except Exception as e:  # Drucker aus oder nicht erreichbar
+            log.debug("%s nicht erreichbar: %s", printer, e)
+            old = self._mr_state.get(printer, {})
+            self._mr_state[printer] = {"t": self.clock(), "connected": False,
+                                       "tools": old.get("tools", [])}
+        finally:
+            self._mr_busy.discard(printer)
+
+    async def assign_tool(self, printer: str, tool: int, spool_id: int) -> dict:
+        """Spule einem Werkzeug eines Klipper-Druckers mit Werkzeugwechsler (INDX) zuweisen."""
+        mr = self.moonraker[printer]
+        async with self._tool_lock:  # Doppelklick / zwei offene Seiten
+            tools = {t["tool"]: t for t in await mr.tools()}
+            if tool not in tools:
+                raise ValueError(f"{printer} hat kein Werkzeug T{tool}")
+            if await mr.busy():
+                raise ValueError(f"{printer} arbeitet gerade – Zuweisung nach dem Druck wiederholen")
+            spool = await self.spoolman.spool(spool_id)
+            for other in tools.values():  # eine Rolle kann nur in einem Werkzeug stecken
+                if other["tool"] != tool and other["spool_id"] == spool_id:
+                    await mr.set_tool_spool(other["tool"], None)
+            await mr.set_tool_spool(tool, spool_id)
+            now = {t["tool"]: t["spool_id"] for t in await mr.tools()}
+            if now.get(tool) != spool_id:
+                raise RuntimeError(f"T{tool} hat die Spule nicht übernommen – am Drucker prüfen")
+
+            # Die Rolle hat ihren Platz: nicht mehr auf einen AMS-Slot warten
+            for det in self.detectors.values():
+                if det.armed_spool == spool_id:
+                    det.disarm()
+            if self.ready and self.ready["spool_id"] == spool_id:
+                self.ready = None
+
+            loc = f"{self._location(printer)} T{tool}"
+            await self.spoolman.move_all(loc, self.cfg.storage_location, except_id=spool_id)
+            await self.spoolman.place(spool, loc, self._is_printer_location)
+            self._invalidate()
+        await self.refresh_moonraker(printer)
+        self.event("ok", f"{printer} T{tool}: {spool_label(spool)} zugewiesen")
+        return {"result": "assigned"}
 
     async def learn_pa(self, printer: str) -> dict:
         """Aktuellen Pressure Advance des Druckers beim Filament der aktiven Spule speichern."""
@@ -515,6 +571,8 @@ class Bridge:
                                      skip_bambu=self._bambuddy(printer))
         await self.spoolman.place(spool, loc, self._is_printer_location)
         self._invalidate()
+        if self.ready and self.ready["spool_id"] == spool["id"]:
+            self.ready = None
         ok = await p.verify_tray(slot, setting)
         if ok:
             self.event("ok", f"{printer} {slot_name(slot)}: {spool_label(spool)} eingestellt")
@@ -557,6 +615,8 @@ class Bridge:
         by_loc = {s.get("location"): spool_label(s) for s in spools if s.get("location")}
         by_id = {s["id"]: spool_label(s) for s in spools}
 
+        now = self.clock()
+        spool_by_id = {sp["id"]: sp for sp in spools}
         printers = []
         for name, p in self.bambu.items():
             det = self.detectors[name]
@@ -579,10 +639,23 @@ class Bridge:
                              "armed": armed, "armed_label": by_id.get(armed, "") if armed else "",
                              "slots": slots})
         for name in self.moonraker:
-            printers.append({"name": name, "type": "moonraker", "connected": True,
-                             "spool": by_loc.get(self._location(name), "")})
-        now = self.clock()
-        spool_by_id = {sp["id"]: sp for sp in spools}
+            ms = self._mr_state.get(name)
+            if ms is None or now - ms["t"] > self.MR_POLL:
+                self._spawn(self.refresh_moonraker(name))  # im Hintergrund, die Seite wartet nicht
+            ms = ms or {"connected": False, "tools": []}
+            tools = []
+            for t in ms["tools"]:
+                sp = spool_by_id.get(t["spool_id"])
+                tools.append({"tool": t["tool"], "spool_id": t["spool_id"],
+                              "spool": spool_label(sp) if sp else "",
+                              "color": spool_view(sp)["color"] if sp else "",
+                              "remaining": sp.get("remaining_weight") if sp else None})
+            printers.append({"name": name, "type": "moonraker", "connected": ms["connected"],
+                             "spool": by_loc.get(self._location(name), ""), "tools": tools})
+        ready = None
+        if self.ready and now - self.ready["t"] <= self.READY_SECONDS:
+            sp = spool_by_id.get(self.ready["spool_id"])
+            ready = spool_view(sp) if sp else None
         scales = []
         for r, sc in self.scales.items():
             spool = None
@@ -603,6 +676,7 @@ class Bridge:
             "update": self.updates.update_available if self.updates else None,
             "printers": printers,
             "scales": scales,
+            "ready": ready,
             "inventory": sorted((spool_view(sp, tuning(sp)) for sp in spools),
                                 key=lambda x: (x["location"].lower(), x["label"].lower())),
             "events": list(self.events),
