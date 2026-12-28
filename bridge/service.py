@@ -102,9 +102,11 @@ class Bridge:
         self._mr_state: dict[str, dict] = {}    # Klipper-Drucker -> {"t", "connected", "tools"}
         self._mr_busy: set = set()              # laufende Abfragen
         self._tool_lock = asyncio.Lock()
+        self.tool_pending: dict[str, dict] = {}  # Klipper-Drucker -> laufende Zuweisung {tool, spool_id}
         self._k_quiet: dict[tuple, float] = {}  # (drucker, slot) -> bis dann nichts lernen
 
     READY_SECONDS = 900.0  # so lange bietet die Statusseite die gewogene Spule zum Zuweisen an
+    TOOL_WAIT = 5.0        # s, danach läuft eine Werkzeug-Zuweisung im Hintergrund weiter
     MR_POLL = 5.0          # s zwischen zwei Abfragen der Klipper-Werkzeuge
     K_QUIET = 20.0  # s nach Einlegen/Setzen: K-Änderungen kommen von uns/dem Drucker, nicht vom Nutzer
 
@@ -334,6 +336,33 @@ class Bridge:
         finally:
             self._mr_busy.discard(printer)
 
+    async def request_tool(self, printer: str, tool: int, spool_id: int) -> dict:
+        """Zuweisung starten und kurz abwarten.
+
+        Führt der Drucker gerade ein langes Makro aus, läuft sie im Hintergrund weiter und
+        wird danach eingetragen.
+        """
+        if printer in self.tool_pending:
+            raise ValueError(f"{printer} trägt noch die vorige Zuweisung ein – bitte kurz warten")
+        self.tool_pending[printer] = {"tool": tool, "spool_id": spool_id}
+        task = asyncio.ensure_future(self.assign_tool(printer, tool, spool_id))
+        self._tasks.add(task)
+        done, _ = await asyncio.wait({task}, timeout=self.TOOL_WAIT)
+        if done:
+            self._tasks.discard(task)
+            self.tool_pending.pop(printer, None)
+            return task.result()
+
+        def finished(t: asyncio.Task) -> None:
+            self._tasks.discard(t)
+            self.tool_pending.pop(printer, None)
+            if not t.cancelled() and t.exception():
+                self.event("error", f"{printer} T{tool}: "
+                                    f"{str(t.exception()) or 'Drucker antwortet nicht'} – bitte erneut zuweisen")
+        task.add_done_callback(finished)
+        self.event("info", f"{printer} T{tool}: wird eingetragen, sobald der Drucker sein Makro beendet hat")
+        return {"result": "pending"}
+
     async def assign_tool(self, printer: str, tool: int, spool_id: int) -> dict:
         """Spule einem Werkzeug eines Klipper-Druckers mit Werkzeugwechsler (INDX) zuweisen."""
         mr = self.moonraker[printer]
@@ -341,9 +370,11 @@ class Bridge:
             tools = {t["tool"]: t for t in await mr.tools()}
             if tool not in tools:
                 raise ValueError(f"{printer} hat kein Werkzeug T{tool}")
-            if await mr.busy():
-                raise ValueError(f"{printer} arbeitet gerade – Zuweisung nach dem Druck wiederholen")
             spool = await self.spoolman.spool(spool_id)
+            # Die Rolle hat ihren Platz: nicht mehr auf einen AMS-Slot warten
+            for det in self.detectors.values():
+                if det.armed_spool == spool_id:
+                    det.disarm()
             for other in tools.values():  # eine Rolle kann nur in einem Werkzeug stecken
                 if other["tool"] != tool and other["spool_id"] == spool_id:
                     await mr.set_tool_spool(other["tool"], None)
@@ -352,10 +383,6 @@ class Bridge:
             if now.get(tool) != spool_id:
                 raise RuntimeError(f"T{tool} hat die Spule nicht übernommen – am Drucker prüfen")
 
-            # Die Rolle hat ihren Platz: nicht mehr auf einen AMS-Slot warten
-            for det in self.detectors.values():
-                if det.armed_spool == spool_id:
-                    det.disarm()
             if self.ready and self.ready["spool_id"] == spool_id:
                 self.ready = None
 
@@ -651,7 +678,8 @@ class Bridge:
                               "color": spool_view(sp)["color"] if sp else "",
                               "remaining": sp.get("remaining_weight") if sp else None})
             printers.append({"name": name, "type": "moonraker", "connected": ms["connected"],
-                             "spool": by_loc.get(self._location(name), ""), "tools": tools})
+                             "spool": by_loc.get(self._location(name), ""), "tools": tools,
+                             "pending": self.tool_pending.get(name)})
         ready = None
         if self.ready and now - self.ready["t"] <= self.READY_SECONDS:
             sp = spool_by_id.get(self.ready["spool_id"])

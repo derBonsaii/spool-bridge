@@ -114,7 +114,7 @@ services:
 
 ### 3.4 Prüfen
 
-- **Logs** der App: Die erste Zeile zeigt die Version (`spool-bridge 0.8.0`). Bei Bambu-Druckern folgt `x2d: verbunden mit …`.
+- **Logs** der App: Die erste Zeile zeigt die Version (`spool-bridge 0.8.1`). Bei Bambu-Druckern folgt `x2d: verbunden mit …`.
 - **Statusseite:** `http://<NAS-IP>:8099`. Der X2D erscheint mit grünem Punkt und seinen AMS-Slots.
 - **Spoolman:** Unter *Einstellungen → Extra-Felder* hat die Bridge diese Felder angelegt:
   - bei der Spule: **NFC Tag**, **Bambu Spulen-UUID**, **Stammplatz**
@@ -399,7 +399,7 @@ Nimmst du eine Spule aus dem AMS, stellt die Bridge sie in Spoolman an ihren **S
 
 Spule am SV08-Leser scannen, fertig.
 
-**Mit Werkzeugwechsler (INDX):** Spule wiegen und auf der Statusseite auf **In T0**, **In T1** … tippen. Die Bridge trägt sie mit `INDX_SET_SPOOL` beim Werkzeug ein, setzt den Lagerort auf z. B. `SV08 T2` und wartet nicht mehr auf einen AMS-Slot. Die Knöpfe bleiben nach dem Wiegen 15 Minuten stehen. Steckte die Rolle schon in einem anderen Werkzeug, wird sie dort ausgetragen. Während der Drucker druckt oder sich bewegt, lehnt die Bridge die Zuweisung ab, in einer Druckpause geht sie.
+**Mit Werkzeugwechsler (INDX):** Spule wiegen und auf der Statusseite auf **In T0**, **In T1** … tippen. Die Bridge trägt sie mit `INDX_SET_SPOOL` beim Werkzeug ein, setzt den Lagerort auf z. B. `SV08 T2` und wartet nicht mehr auf einen AMS-Slot. Die Knöpfe bleiben nach dem Wiegen 15 Minuten stehen. Steckte die Rolle schon in einem anderen Werkzeug, wird sie dort ausgetragen. Das geht auch während eines Drucks. Läuft gerade ein längeres Makro (z. B. Reinigung), trägt der Drucker die Rolle erst danach ein, die Statusseite zeigt das an.
 
 Die Anzahl der Werkzeuge liest die Bridge aus dem Drucker. Damit der Verbrauch abgezogen wird, muss in INDX `spool_sync` auf `spoolman` stehen.
 
