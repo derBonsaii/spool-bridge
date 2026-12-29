@@ -114,7 +114,7 @@ services:
 
 ### 3.4 Prüfen
 
-- **Logs** der App: Die erste Zeile zeigt die Version (`spool-bridge 0.8.1`). Bei Bambu-Druckern folgt `x2d: verbunden mit …`.
+- **Logs** der App: Die erste Zeile zeigt die Version (`spool-bridge 0.9.0`). Bei Bambu-Druckern folgt `x2d: verbunden mit …`.
 - **Statusseite:** `http://<NAS-IP>:8099`. Der X2D erscheint mit grünem Punkt und seinen AMS-Slots.
 - **Spoolman:** Unter *Einstellungen → Extra-Felder* hat die Bridge diese Felder angelegt:
   - bei der Spule: **NFC Tag**, **Bambu Spulen-UUID**, **Stammplatz**
@@ -407,7 +407,7 @@ Die Anzahl der Werkzeuge liest die Bridge aus dem Drucker. Damit der Verbrauch a
 
 Mit `feeder_load: true` öffnet die Bridge danach den Lade-Dialog von INDX mit dem passenden Material. Es bewegt sich nichts, bis du am Drucker bestätigst. Während eines Drucks öffnet sie ihn nicht. Das Material trägt INDX beim Laden selbst ein.
 
-**OrcaSlicer:** Mit `orca_sync: true` legt die Bridge Material, Farbe und Temperaturen je Werkzeug in Moonraker ab (Datenbank, Bereich `lane_data`). OrcaSlicer liest sie beim Synchronisieren der Filamente. Ohne weitere Angabe wählt Orca ein Profil nach dem Material. Für ein bestimmtes Profil trägst du dessen `filament_id` in Spoolman beim Filament unter **Orca Filament-ID** ein.
+**OrcaSlicer:** Mit `orca_sync: true` legt die Bridge Material, Farbe und Temperaturen je Werkzeug in Moonraker ab (Datenbank, Bereich `lane_data`). OrcaSlicer liest sie beim Synchronisieren der Filamente. Dafür muss in Orca in den Druckereinstellungen unter *Basisinformationen → Erweitert* der **Printer Agent** auf **Moonraker** stehen (Experten- bzw. erweiterter Modus). Ohne weitere Angabe wählt Orca ein Profil nach dem Material. Für ein bestimmtes Profil trägst du dessen `filament_id` in Spoolman beim Filament unter **Orca Filament-ID** ein.
 
 ### Manuell korrigieren
 

@@ -104,6 +104,7 @@ class Bridge:
         self._tool_lock = asyncio.Lock()
         self.tool_pending: dict[str, dict] = {}  # Klipper-Drucker -> laufende Zuweisung {tool, spool_id}
         self._feeder: dict[tuple, bool] = {}     # (Klipper-Drucker, Werkzeug) -> Filament in der Leiste
+        self._lane_lock = asyncio.Lock()
         self._lanes: dict[str, dict] = {}        # Klipper-Drucker -> zuletzt abgelegte Orca-Einträge
         self._k_quiet: dict[tuple, float] = {}  # (drucker, slot) -> bis dann nichts lernen
 
@@ -346,14 +347,15 @@ class Bridge:
         if not self.cfg.printers[printer].orca_sync:
             return
         mr = self.moonraker[printer]
-        tools = await mr.tools()
-        spools = {s["id"]: s for s in await self.cached_spools()}
-        done = self._lanes.setdefault(printer, {})
-        for t in tools:
-            lane = lane_data(t["tool"], spools.get(t["spool_id"]), printer)
-            if done.get(t["tool"]) != lane:
-                await mr.set_lane(t["tool"], lane)
-                done[t["tool"]] = lane
+        async with self._lane_lock:  # sonst könnte ein älterer Stand den neueren überschreiben
+            tools = await mr.tools()
+            spools = {s["id"]: s for s in await self.cached_spools()}
+            done = self._lanes.setdefault(printer, {})
+            for t in tools:
+                lane = lane_data(t["tool"], spools.get(t["spool_id"]), printer)
+                if done.get(t["tool"]) != lane:
+                    await mr.set_lane(t["tool"], lane)
+                    done[t["tool"]] = lane
 
     async def run_lane_sync(self) -> None:
         """Hält die Orca-Einträge aktuell, auch wenn die Zuordnung am Drucker geändert wird."""
