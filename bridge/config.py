@@ -25,6 +25,10 @@ class PrinterCfg:
     # Format des Lagerorts für AMS-Slots. Platzhalter: {printer} {unit} {slot}
     # Standard: "X2D AMS A1". Bambuddy-Format: "{printer} - AMS {unit} Slot {slot}"
     slot_location: str = ""
+    # Klipper: Filamente der Werkzeuge für OrcaSlicer in Moonraker ablegen (lane_data)
+    orca_sync: bool = False
+    # Klipper mit INDX: nach einer Meldung der Wandleiste den Lade-Dialog am Drucker öffnen
+    feeder_load: bool = False
 
 
 @dataclass
@@ -49,6 +53,11 @@ def load(path: str | Path) -> Config:
         p.setdefault("location", name.upper())
         if p.get("bambu_rfid", "bridge") not in ("bridge", "bambuddy"):
             raise ValueError(f"Drucker '{name}': bambu_rfid muss 'bridge' oder 'bambuddy' sein")
+        for key in ("orca_sync", "feeder_load"):
+            if not isinstance(p.get(key, False), bool):
+                raise ValueError(f"Drucker '{name}': {key} muss true oder false sein")
+            if p.get(key) and ptype != "moonraker":
+                raise ValueError(f"Drucker '{name}': {key} gibt es nur bei type: moonraker")
         if not p.get("slot_location"):
             p["slot_location"] = ("{printer} - AMS {unit} Slot {slot}"
                                   if p.get("bambu_rfid") == "bambuddy" else "{printer} AMS {unit}{slot}")

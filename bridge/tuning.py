@@ -32,6 +32,32 @@ def pa_key(printer: str) -> str:
     return f"pa_{slug(printer)}"
 
 
+def orca_key(printer: str) -> str:
+    return f"orca_{slug(printer)}"
+
+
+def lane_data(tool: int, spool: Optional[dict], printer: str) -> dict:
+    """Eintrag für OrcaSlicer (Moonraker-Datenbank, Bereich lane_data), ohne Spule leer.
+
+    Orca liest "lane" als Text. "filament_id" ist die Kennung eines Orca-Filamentprofils und
+    steht nur drin, wenn sie in Spoolman eingetragen ist. Sonst wählt Orca nach dem Material.
+    """
+    f = (spool or {}).get("filament") or {}
+    color = f.get("color_hex") or (f.get("multi_color_hexes") or "").split(",")[0]
+    lane = {
+        "lane": str(tool),
+        "material": (f.get("material") or "").strip(),
+        "color": f"#{color.lstrip('#')[:6].upper()}" if color else "",
+        "nozzle_temp": f.get("settings_extruder_temp"),
+        "bed_temp": f.get("settings_bed_temp"),
+        "spool_id": (spool or {}).get("id"),
+    }
+    profile = _decode_extra((f.get("extra") or {}).get(orca_key(printer)))
+    if profile:
+        lane["filament_id"] = str(profile).strip()
+    return lane
+
+
 def extra_number(filament: dict, key: str) -> Optional[float]:
     raw = _decode_extra((filament.get("extra") or {}).get(key))
     if raw in (None, ""):
