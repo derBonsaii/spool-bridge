@@ -779,6 +779,7 @@ class FakeIndx(FakeMoonraker):
         super().__init__()
         self.vars = {"tool_count": 4, "active_tool": 0, "t0_spool": 6, "t1_spool": 7}
         self.ignore, self.gate = False, None
+        self.print_state, self.lanes, self.lane_writes = "standby", {}, 0
 
     def app(self):
         a = web.Application()
@@ -789,14 +790,24 @@ class FakeIndx(FakeMoonraker):
             if self.gate:
                 await self.gate.wait()
             args = dict(p.split("=") for p in line.split()[1:])
-            if not self.ignore:
+            if line.startswith("INDX_SET_SPOOL") and not self.ignore:
                 self.vars[f"t{args['TOOL']}_spool"] = int(args["ID"])
             return web.json_response({"result": "ok"})
 
         async def query(r):
-            objs = {"save_variables": {"variables": self.vars}}
+            objs = {"save_variables": {"variables": self.vars},
+                    "print_stats": {"state": self.print_state},
+                    "gcode_macro LOAD_FILAMENT": {"filament_presets": {"PLA": {}, "PETG": {}}}}
             return web.json_response({"result": {"status": {k: objs[k] for k in r.query if k in objs}}})
 
+        async def db(r):
+            body = await r.json()
+            assert body["namespace"] == "lane_data"
+            self.lanes[body["key"]] = body["value"]
+            self.lane_writes += 1
+            return web.json_response({"result": body})
+
+        a.router.add_post("/server/database/item", db)
         a.router.add_post("/printer/gcode/script", script)
         a.router.add_get("/printer/objects/query", query)
         return a
@@ -897,3 +908,115 @@ async def test_ready_spool_expires_and_offline_printer(indx):
     st = await bridge.state()
     assert st["ready"] is None
     assert not next(p for p in st["printers"] if p["name"] == "sv08")["connected"]
+
+
+# ---------------------------------------------------------------- Wandleiste und OrcaSlicer
+def _feed(client, tool, filament=True, printer="sv08"):
+    return client.post("/api/feeder", json={"printer": printer, "tool": tool, "filament": filament})
+
+
+async def test_feeder_assigns_weighed_spool_once(indx, aiohttp_client):
+    fake, bridge, printer, clock, mr = indx
+    client = await aiohttp_client(make_app(bridge))
+    await bridge.handle_scan("x2d", "04A1B2C3")
+    clock["t"] = bridge.READY_SECONDS - 1
+    r = await _feed(client, 2)
+    assert r.status == 200 and await r.json() == {"result": "assigned", "spool_id": 1}
+    assert mr.gcode == ["INDX_SET_SPOOL TOOL=2 ID=1"]  # ohne feeder_load kein Lade-Dialog
+    assert fake.spools[1]["location"] == "SV08 T2" and bridge.ready is None
+
+    # Schalter prellt oder Meldung kommt doppelt: die nächste Spule landet nicht hier
+    await bridge.handle_scan("x2d", "04A1B2C3")
+    assert (await (await _feed(client, 2)).json())["result"] == "unchanged"
+    assert bridge.ready and len(mr.gcode) == 1
+    assert (await (await _feed(client, 2, False)).json())["result"] == "removed"
+    assert mr.vars["t2_spool"] == 1  # Herausziehen allein löscht nichts
+
+
+async def test_feeder_without_or_with_expired_spool_keeps_assignment(indx, aiohttp_client):
+    fake, bridge, printer, clock, mr = indx
+    client = await aiohttp_client(make_app(bridge))
+    assert (await (await _feed(client, 0)).json())["result"] == "no_spool"
+    await bridge.handle_scan("x2d", "04A1B2C3")
+    clock["t"] = bridge.READY_SECONDS + 1
+    assert (await (await _feed(client, 1)).json())["result"] == "no_spool"
+    assert mr.gcode == [] and (mr.vars["t0_spool"], mr.vars["t1_spool"]) == (6, 7)
+
+
+async def test_feeder_retry_after_failure_and_bad_input(indx, aiohttp_client):
+    fake, bridge, printer, clock, mr = indx
+    client = await aiohttp_client(make_app(bridge))
+    await bridge.handle_scan("x2d", "04A1B2C3")
+    mr.ignore = True
+    assert (await _feed(client, 2)).status == 400
+    mr.ignore = False
+    assert (await (await _feed(client, 2)).json())["result"] == "assigned"
+    assert (await _feed(client, 1, "ja")).status == 400
+    assert (await _feed(client, 1, printer="x2d")).status == 400
+    assert (await client.post("/api/feeder", json={"printer": "sv08", "tool": 1})).status == 400
+
+
+async def test_feeder_offers_load_only_when_idle(indx):
+    fake, bridge, printer, clock, mr = indx
+    bridge.cfg.printers["sv08"].feeder_load = True
+
+    async def feed(tool, material):
+        fake.spools[1]["filament"]["material"] = material
+        mr.gcode.clear()
+        await bridge.handle_scan("x2d", "04A1B2C3")
+        assert (await bridge.handle_feeder("sv08", tool, True))["result"] == "assigned"
+        await _settle(bridge)
+        return mr.gcode[-1]
+
+    assert await feed(0, "PLA") == "INDX_LOAD TOOL=0 TYPE=PLA COLOR=other ASK=1"
+    assert await feed(1, "PLA Matte") == "INDX_LOAD TOOL=1 TYPE=PLA COLOR=other ASK=1"
+    assert await feed(2, "PEEK") == "INDX_LOAD TOOL=2"  # INDX fragt nach dem Material
+    mr.print_state = "printing"
+    assert await feed(3, "PLA") == "INDX_SET_SPOOL TOOL=3 ID=1"
+
+
+async def test_feeder_view_for_display(indx, aiohttp_client):
+    fake, bridge, printer, clock, mr = indx
+    client = await aiohttp_client(make_app(bridge))
+    fake.spools[1].update(remaining_weight=450, initial_weight=1000)
+    mr.vars["t0_spool"] = 1
+    r = await client.get("/api/feeder", params={"printer": "sv08", "tool": 0})
+    assert await r.json() == {"tool": 0, "spool_id": 1, "vendor": "Polytera", "material": "PLA",
+                              "name": "Rot", "color": "FF0000", "remaining": 450, "total": 1000}
+    r = await client.get("/api/feeder", params={"printer": "sv08", "tool": 3})
+    assert (await r.json())["spool_id"] is None
+    assert (await client.get("/api/feeder", params={"printer": "sv08", "tool": 9})).status == 400
+
+
+async def test_orca_lanes_follow_assignment(indx):
+    fake, bridge, printer, clock, mr = indx
+    await bridge.assign_tool("sv08", 2, 1)
+    assert mr.lanes == {}  # standardmässig aus
+
+    bridge.cfg.printers["sv08"].orca_sync = True
+    assert bridge.filament_fields()["orca_sv08"] == ("Orca Filament-ID sv08", "text")
+    fake.spools[1]["filament"].update(settings_extruder_temp=220, settings_bed_temp=60,
+                                      extra={"orca_sv08": json.dumps("P12ab")})
+    bridge._invalidate()
+    await bridge.sync_lanes("sv08")
+    assert mr.lanes["T2"] == {"lane": "2", "material": "PLA", "color": "#FF0000", "nozzle_temp": 220,
+                              "bed_temp": 60, "spool_id": 1, "filament_id": "P12ab"}
+    assert mr.lanes["T3"]["material"] == "" and mr.lane_writes == 4
+    await bridge.sync_lanes("sv08")
+    assert mr.lane_writes == 4  # nichts geändert, nichts geschrieben
+
+    await bridge.assign_tool("sv08", 3, 1)  # Rolle umgesteckt
+    assert mr.lanes["T2"]["material"] == "" and mr.lanes["T3"]["material"] == "PLA"
+    assert "filament_id" not in mr.lanes["T2"]
+
+
+def test_config_feeder_and_orca_options(tmp_path):
+    from bridge.config import load
+    f = tmp_path / "c.yaml"
+    base = "spoolman_url: http://x\nprinters:\n  p:\n    type: {}\n    {}\n"
+    f.write_text(base.format("moonraker", "orca_sync: true"))
+    assert load(f).printers["p"].orca_sync and not load(f).printers["p"].feeder_load
+    for typ, opt in (("bambu", "orca_sync: true"), ("moonraker", "feeder_load: ja")):
+        f.write_text(base.format(typ, opt))
+        with pytest.raises(ValueError):
+            load(f)

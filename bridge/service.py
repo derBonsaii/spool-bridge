@@ -12,9 +12,9 @@ from . import __version__
 from .bambu import BambuPrinter, Slot, slot_name, tray_cali
 from .config import Config
 from .detector import SlotDetector
-from .filament import bambu_spool_info, tray_setting
+from .filament import bambu_spool_info, base_material, tray_setting
 from .moonraker import Moonraker
-from .tuning import find_profile, k_cali_key, k_key, extra_number, pa_key, resolve
+from .tuning import find_profile, k_cali_key, k_key, extra_number, lane_data, orca_key, pa_key, resolve
 from .spoolman import Spoolman, empty_spool_weight, filament_label, spool_tags, uid_matches, normalize_uid, spool_choice_label, spool_label
 
 log = logging.getLogger(__name__)
@@ -103,10 +103,14 @@ class Bridge:
         self._mr_busy: set = set()              # laufende Abfragen
         self._tool_lock = asyncio.Lock()
         self.tool_pending: dict[str, dict] = {}  # Klipper-Drucker -> laufende Zuweisung {tool, spool_id}
+        self._feeder: dict[tuple, bool] = {}     # (Klipper-Drucker, Werkzeug) -> Filament in der Leiste
+        self._lane_lock = asyncio.Lock()
+        self._lanes: dict[str, dict] = {}        # Klipper-Drucker -> zuletzt abgelegte Orca-Einträge
         self._k_quiet: dict[tuple, float] = {}  # (drucker, slot) -> bis dann nichts lernen
 
     READY_SECONDS = 900.0  # so lange bietet die Statusseite die gewogene Spule zum Zuweisen an
     TOOL_WAIT = 5.0        # s, danach läuft eine Werkzeug-Zuweisung im Hintergrund weiter
+    LANE_SYNC = 30.0       # s zwischen zwei Abgleichen für OrcaSlicer
     MR_POLL = 5.0          # s zwischen zwei Abfragen der Klipper-Werkzeuge
     K_QUIET = 20.0  # s nach Einlegen/Setzen: K-Änderungen kommen von uns/dem Drucker, nicht vom Nutzer
 
@@ -119,6 +123,8 @@ class Bridge:
                 fields[k_cali_key(name)] = (f"K-Profil {name}", "integer")
             else:
                 fields[pa_key(name)] = (f"Pressure Advance {name}", "float")
+                if p.orca_sync:
+                    fields[orca_key(name)] = (f"Orca Filament-ID {name}", "text")
         return fields
 
     # ------------------------------------------------------------ Setup
@@ -336,7 +342,95 @@ class Bridge:
         finally:
             self._mr_busy.discard(printer)
 
-    async def request_tool(self, printer: str, tool: int, spool_id: int) -> dict:
+    async def sync_lanes(self, printer: str) -> None:
+        """Filamente aller Werkzeuge für OrcaSlicer ablegen, nur was sich geändert hat."""
+        if not self.cfg.printers[printer].orca_sync:
+            return
+        mr = self.moonraker[printer]
+        async with self._lane_lock:  # sonst könnte ein älterer Stand den neueren überschreiben
+            tools = await mr.tools()
+            spools = {s["id"]: s for s in await self.cached_spools()}
+            done = self._lanes.setdefault(printer, {})
+            for t in tools:
+                lane = lane_data(t["tool"], spools.get(t["spool_id"]), printer)
+                if done.get(t["tool"]) != lane:
+                    await mr.set_lane(t["tool"], lane)
+                    done[t["tool"]] = lane
+
+    async def run_lane_sync(self) -> None:
+        """Hält die Orca-Einträge aktuell, auch wenn die Zuordnung am Drucker geändert wird."""
+        failed: set = set()
+        while True:
+            for name in self.moonraker:
+                try:
+                    await self.sync_lanes(name)
+                    failed.discard(name)
+                except Exception as e:  # Drucker oder Spoolman aus: nur einmal melden
+                    if name not in failed:
+                        log.warning("%s: Filamente für OrcaSlicer nicht aktualisiert: %s", name, e)
+                    failed.add(name)
+            await asyncio.sleep(self.LANE_SYNC)
+
+    # ------------------------------------------------------------ Wandleiste
+    def ready_spool_id(self) -> Optional[int]:
+        """Zuletzt gewogene Spule, solange sie noch auf einen Platz wartet."""
+        if self.ready and self.clock() - self.ready["t"] <= self.READY_SECONDS:
+            return self.ready["spool_id"]
+        return None
+
+    async def handle_feeder(self, printer: str, tool: int, filament: bool) -> dict:
+        """Meldung eines Filamentschalters: Filament in den Platz von T<tool> geschoben / heraus.
+
+        Beim Einschieben bekommt das Werkzeug die zuletzt gewogene Spule. Die Leiste meldet nur
+        Wechsel. Eine wiederholte Meldung ohne Herausziehen dazwischen ändert nichts.
+        """
+        key = (printer, tool)
+        if not filament:
+            self._feeder[key] = False
+            return {"result": "removed"}
+        if self._feeder.get(key):
+            return {"result": "unchanged"}
+        spool_id = self.ready_spool_id()
+        if spool_id is None:
+            self._feeder[key] = True
+            self.event("info", f"{printer} T{tool}: Filament eingeschoben, aber keine frisch gewogene "
+                               f"Spule – Zuordnung bleibt, wie sie ist")
+            return {"result": "no_spool"}
+        res = await self.request_tool(printer, tool, spool_id,
+                                      load=self.cfg.printers[printer].feeder_load)
+        self._feeder[key] = True  # erst nach Erfolg: sonst darf die Leiste es nochmals versuchen
+        return {**res, "spool_id": spool_id}
+
+    async def feeder_view(self, printer: str, tool: int) -> dict:
+        """Kurze Angaben zu einem Werkzeug fürs Display der Wandleiste."""
+        tools = {t["tool"]: t["spool_id"] for t in await self.moonraker[printer].tools()}
+        if tool not in tools:
+            raise ValueError(f"{printer} hat kein Werkzeug T{tool}")
+        spool = next((s for s in await self.cached_spools() if s["id"] == tools[tool]), None)
+        out = {"tool": tool, "spool_id": None, "vendor": "", "material": "", "name": "",
+               "color": "", "remaining": None, "total": None}
+        if spool:
+            v = spool_view(spool)
+            f = spool.get("filament") or {}
+            out.update(spool_id=spool["id"], vendor=v["vendor"], material=f.get("material") or "",
+                       name=f.get("name") or "", color=v["color"], remaining=v["remaining"],
+                       total=v["total"])
+        return out
+
+    async def _offer_load(self, printer: str, tool: int, spool: dict) -> None:
+        """Lade-Dialog öffnen. Klappt das nicht, bleibt die Zuweisung trotzdem gültig."""
+        material = ((spool.get("filament") or {}).get("material") or "").strip().upper()
+        try:
+            if await self.moonraker[printer].offer_load(tool, [material, base_material(material)]
+                                                        if material else []):
+                self.event("info", f"{printer} T{tool}: Laden am Drucker bestätigen")
+            else:
+                self.event("info", f"{printer} T{tool}: Druck läuft, Lade-Dialog nicht geöffnet")
+        except Exception as e:
+            self.event("warn", f"{printer} T{tool}: Lade-Dialog nicht geöffnet "
+                               f"({str(e) or 'Drucker antwortet nicht'})")
+
+    async def request_tool(self, printer: str, tool: int, spool_id: int, load: bool = False) -> dict:
         """Zuweisung starten und kurz abwarten.
 
         Führt der Drucker gerade ein langes Makro aus, läuft sie im Hintergrund weiter und
@@ -345,7 +439,7 @@ class Bridge:
         if printer in self.tool_pending:
             raise ValueError(f"{printer} trägt noch die vorige Zuweisung ein – bitte kurz warten")
         self.tool_pending[printer] = {"tool": tool, "spool_id": spool_id}
-        task = asyncio.ensure_future(self.assign_tool(printer, tool, spool_id))
+        task = asyncio.ensure_future(self.assign_tool(printer, tool, spool_id, load))
         self._tasks.add(task)
         done, _ = await asyncio.wait({task}, timeout=self.TOOL_WAIT)
         if done:
@@ -363,7 +457,7 @@ class Bridge:
         self.event("info", f"{printer} T{tool}: wird eingetragen, sobald der Drucker sein Makro beendet hat")
         return {"result": "pending"}
 
-    async def assign_tool(self, printer: str, tool: int, spool_id: int) -> dict:
+    async def assign_tool(self, printer: str, tool: int, spool_id: int, load: bool = False) -> dict:
         """Spule einem Werkzeug eines Klipper-Druckers mit Werkzeugwechsler (INDX) zuweisen."""
         mr = self.moonraker[printer]
         async with self._tool_lock:  # Doppelklick / zwei offene Seiten
@@ -392,6 +486,12 @@ class Bridge:
             self._invalidate()
         await self.refresh_moonraker(printer)
         self.event("ok", f"{printer} T{tool}: {spool_label(spool)} zugewiesen")
+        try:
+            await self.sync_lanes(printer)
+        except Exception as e:  # der regelmässige Abgleich holt es nach
+            log.warning("%s: Filamente für OrcaSlicer nicht aktualisiert: %s", printer, e)
+        if load:
+            self._spawn(self._offer_load(printer, tool, spool))
         return {"result": "assigned"}
 
     async def learn_pa(self, printer: str) -> dict:

@@ -30,6 +30,8 @@ printers:
     type: moonraker
     url: http://sv08.local:7125 # Moonraker-Adresse des SV08
     location: SV08
+    # orca_sync: true           # Material und Farbe je Werkzeug (INDX) für OrcaSlicer bereitstellen
+    # feeder_load: true         # Wandleiste: nach dem Einschieben den Lade-Dialog von INDX öffnen
 
 # Welcher NFC-Leser gehört zu welchem Drucker (reader_id aus der ESPHome-Datei)
 readers:

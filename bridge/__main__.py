@@ -58,6 +58,9 @@ async def main() -> None:
             else:
                 bridge.add_moonraker(Moonraker(name, p.url, session))
 
+        if any(p.orca_sync for p in cfg.printers.values()):
+            lane_task = asyncio.ensure_future(bridge.run_lane_sync())  # Verweis halten
+
         runner = web.AppRunner(make_app(bridge))
         await runner.setup()
         await web.TCPSite(runner, "0.0.0.0", cfg.port).start()

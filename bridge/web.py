@@ -96,6 +96,29 @@ def make_app(bridge: Bridge) -> web.Application:
             bridge.event("warn", f"{printer} T{tool}: {msg}")
             return web.json_response({"result": "error", "message": msg}, status=400)
 
+    async def feeder(request):
+        try:
+            data = await request.json() if request.method == "POST" else request.query
+            printer, tool = str(data["printer"]), int(data["tool"])
+            filament = data["filament"] if request.method == "POST" else None
+        except (KeyError, TypeError, ValueError):
+            return web.json_response({"result": "error", "message": "printer, tool und filament nötig"},
+                                     status=400)
+        if printer not in bridge.moonraker:
+            return web.json_response({"result": "error", "message": "kein Klipper-Drucker"}, status=400)
+        if request.method == "POST" and not isinstance(filament, bool):
+            return web.json_response({"result": "error", "message": "filament muss true oder false sein"},
+                                     status=400)
+        try:
+            if request.method == "GET":
+                return web.json_response(await bridge.feeder_view(printer, tool), dumps=_dumps)
+            return web.json_response(await bridge.handle_feeder(printer, tool, filament))
+        except (ValueError, RuntimeError, ClientError, TimeoutError) as e:
+            msg = str(e) or "Drucker antwortet nicht"
+            if request.method == "POST":
+                bridge.event("warn", f"{printer} T{tool}: {msg}")
+            return web.json_response({"result": "error", "message": msg}, status=400)
+
     async def learn_pa(request):
         data = await request.json()
         printer = str(data.get("printer", ""))
@@ -131,6 +154,8 @@ def make_app(bridge: Bridge) -> web.Application:
     app.router.add_post("/api/scale", scale_cmd)
     app.router.add_post("/api/assign", assign)
     app.router.add_post("/api/assign_tool", assign_tool)
+    app.router.add_post("/api/feeder", feeder)
+    app.router.add_get("/api/feeder", feeder)
     app.router.add_post("/api/learn_pa", learn_pa)
     app.router.add_get("/health", health)
     app.router.add_get("/api/debug", debug)

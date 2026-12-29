@@ -55,6 +55,32 @@ class Moonraker:
         """
         await self.gcode(f"INDX_SET_SPOOL TOOL={tool} ID={spool_id or 0}", timeout=self.MACRO_TIMEOUT)
 
+    async def offer_load(self, tool: int, materials: list[str]) -> bool:
+        """Lade-Dialog der INDX Suite öffnen. Bewegt nichts, bis am Drucker jemand bestätigt.
+
+        materials: mögliche Namen des Materials, der erste bei INDX bekannte wird vorgeschlagen.
+        Das Material trägt INDX beim Laden selbst ein. Vorher von aussen setzen geht nicht:
+        ein Werkzeug mit eingetragenem Material gilt als voll, INDX würde das Laden verweigern.
+        Gibt False zurück, wenn gerade gedruckt wird (dann passiert nichts).
+        """
+        macro = "gcode_macro LOAD_FILAMENT"
+        st = await self._query("print_stats", macro)
+        if (st.get("print_stats") or {}).get("state") in ("printing", "paused"):
+            return False
+        presets = (st.get(macro) or {}).get("filament_presets") or {}
+        known = next((m for m in materials if m in presets), None)
+        # ASK=1: nichts bewegt sich vor der Antwort. COLOR=other: nicht nach der Farbe fragen.
+        extra = f" TYPE={known} COLOR=other ASK=1" if known else ""
+        await self.gcode(f"INDX_LOAD TOOL={tool}{extra}", timeout=self.MACRO_TIMEOUT)
+        return True
+
+    async def set_lane(self, tool: int, lane: dict) -> None:
+        """Filament eines Werkzeugs dort ablegen, wo OrcaSlicer es beim Synchronisieren liest."""
+        async with self.http.post(f"{self.url}/server/database/item",
+                                  json={"namespace": "lane_data", "key": f"T{tool}", "value": lane}) as r:
+            if r.status >= 400:
+                raise RuntimeError(f"Moonraker {self.name} -> {r.status}: {(await r.text())[:200]}")
+
     async def set_pressure_advance(self, value: float) -> None:
         await self.gcode(f"SET_PRESSURE_ADVANCE ADVANCE={value:.4f}")
 

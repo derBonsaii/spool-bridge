@@ -114,7 +114,7 @@ services:
 
 ### 3.4 Prüfen
 
-- **Logs** der App: Die erste Zeile zeigt die Version (`spool-bridge 0.8.1`). Bei Bambu-Druckern folgt `x2d: verbunden mit …`.
+- **Logs** der App: Die erste Zeile zeigt die Version (`spool-bridge 0.9.0`). Bei Bambu-Druckern folgt `x2d: verbunden mit …`.
 - **Statusseite:** `http://<NAS-IP>:8099`. Der X2D erscheint mit grünem Punkt und seinen AMS-Slots.
 - **Spoolman:** Unter *Einstellungen → Extra-Felder* hat die Bridge diese Felder angelegt:
   - bei der Spule: **NFC Tag**, **Bambu Spulen-UUID**, **Stammplatz**
@@ -403,6 +403,12 @@ Spule am SV08-Leser scannen, fertig.
 
 Die Anzahl der Werkzeuge liest die Bridge aus dem Drucker. Damit der Verbrauch abgezogen wird, muss in INDX `spool_sync` auf `spoolman` stehen.
 
+**Mit Wandleiste (Filamentschalter je Werkzeug):** Spule wiegen und das Filament innert 15 Minuten in den Platz schieben. Die Leiste meldet das an `POST /api/feeder`, und die Bridge weist die gewogene Spule diesem Werkzeug zu. Ohne frisch gewogene Spule bleibt die Zuordnung unverändert. Die Leiste darf nur Wechsel melden, nicht den Zustand beim Einschalten.
+
+Mit `feeder_load: true` öffnet die Bridge danach den Lade-Dialog von INDX mit dem passenden Material. Es bewegt sich nichts, bis du am Drucker bestätigst. Während eines Drucks öffnet sie ihn nicht. Das Material trägt INDX beim Laden selbst ein.
+
+**OrcaSlicer:** Mit `orca_sync: true` legt die Bridge Material, Farbe und Temperaturen je Werkzeug in Moonraker ab (Datenbank, Bereich `lane_data`). OrcaSlicer liest sie beim Synchronisieren der Filamente. Dafür muss in Orca in den Druckereinstellungen unter *Basisinformationen → Erweitert* der **Printer Agent** auf **Moonraker** stehen (Experten- bzw. erweiterter Modus). Ohne weitere Angabe wählt Orca ein Profil nach dem Material. Für ein bestimmtes Profil trägst du dessen `filament_id` in Spoolman beim Filament unter **Orca Filament-ID** ein.
+
 ### Manuell korrigieren
 
 Auf der Statusseite mit der Maus über einen belegten Slot oder ein Werkzeug des SV08 fahren, eine Spule wählen und **Setzen** klicken. Am Handy ist die Auswahl immer sichtbar.
@@ -485,6 +491,8 @@ Vorlage: [`config.example.yaml`](config.example.yaml)
 | `type: moonraker` | |
 | `url` | Moonraker-Adresse, z. B. `http://<SV08-IP>:7125` |
 | `location` | Lagerort in Spoolman, z. B. `SV08` |
+| `orca_sync` | `true`: Filamente je INDX-Werkzeug für OrcaSlicer bereitstellen (Standard: `false`) |
+| `feeder_load` | `true`: nach einer Zuweisung über die Wandleiste den Lade-Dialog von INDX öffnen (Standard: `false`) |
 
 **Leser** (`readers:`): `<reader_id>: <Druckername>`. Ohne Druckername trägt der Leser bzw. die Waage nur das Gewicht ein.
 
@@ -526,6 +534,8 @@ Nach Änderungen die App in TrueNAS neu starten.
 | `POST /api/scan` | Scan vom Leser: `{"reader", "uid", "weight"}` |
 | `POST /api/weight` | laufende Meldung der Waage: `{"reader", "uid", "weight"}`. Antwort enthält Befehle (`tare`, `cal:<g>`) |
 | `POST /api/assign_tool` | Spule einem SV08-Werkzeug zuweisen: `{"printer", "tool", "spool_id"}` |
+| `POST /api/feeder` | Meldung der Wandleiste: `{"printer", "tool", "filament": true}` beim Einschieben, `false` beim Herausziehen |
+| `GET /api/feeder?printer=sv08&tool=0` | Filament und Restmenge eines Werkzeugs, für das Display der Leiste |
 | `POST /api/scale` | Befehl an die Waage: `{"reader", "cmd": "tare"}` oder `{"reader", "cmd": "calibrate", "grams": 1250}` |
 
 ---
