@@ -29,6 +29,8 @@ class PrinterCfg:
     orca_sync: bool = False
     # Klipper mit INDX: nach einer Meldung der Wandleiste den Lade-Dialog am Drucker öffnen
     feeder_load: bool = False
+    # Melden, wenn ein neues Filament für diesen Drucker noch nicht fertig kalibriert ist
+    calibration: bool = False
 
 
 @dataclass
@@ -39,6 +41,7 @@ class Config:
     storage_location: str = "Lager"
     window_seconds: float = 60.0
     port: int = 8099
+    notify_url: str = ""  # Webhook für Meldungen aufs Handy, z.B. Home Assistant
     extra: dict = field(default_factory=dict)
 
 
@@ -58,6 +61,8 @@ def load(path: str | Path) -> Config:
                 raise ValueError(f"Drucker '{name}': {key} muss true oder false sein")
             if p.get(key) and ptype != "moonraker":
                 raise ValueError(f"Drucker '{name}': {key} gibt es nur bei type: moonraker")
+        if not isinstance(p.get("calibration", False), bool):
+            raise ValueError(f"Drucker '{name}': calibration muss true oder false sein")
         if not p.get("slot_location"):
             p["slot_location"] = ("{printer} - AMS {unit} Slot {slot}"
                                   if p.get("bambu_rfid") == "bambuddy" else "{printer} AMS {unit}{slot}")
@@ -78,4 +83,5 @@ def load(path: str | Path) -> Config:
         storage_location=raw.get("storage_location", "Lager"),
         window_seconds=float(raw.get("window_seconds", 60)),
         port=int(raw.get("port", 8099)),
+        notify_url=str(raw.get("notify_url") or ""),
     )

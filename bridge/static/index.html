@@ -105,6 +105,7 @@
   <div id="scales"></div>
   <div id="ready"></div>
   <div id="printers"></div>
+  <div id="calib"></div>
 
   <div class="grid2">
     <section class="card">
@@ -380,6 +381,19 @@ function renderPrinters(st) {
   });
 }
 
+/* ---------- Kalibrierung ---------- */
+function renderCalib(st) {
+  if (!changed("calib", st.calibration)) return;
+  const el = $("#calib"), open = el.querySelector("details")?.open;
+  const n = st.calibration.length;
+  el.innerHTML = !n ? "" : `<section class="card"><h2><span class="dot" style="background:var(--warn)"></span>Kalibrierung offen
+      <span class="mute small">${n} Filament${n === 1 ? "" : "e"}</span></h2>
+    <div class="mute small">Erledigte Tests in Spoolman beim Filament ankreuzen. Farben mit gleicher Orca Filament-ID gelten zusammen.</div>
+    <details${open ? " open" : ""}><summary>anzeigen</summary><table><tbody>${st.calibration.map(c => `<tr><td>${sw(c.color)}</td>
+      <td>${esc(c.label)}<div class="mute small">${esc(c.printer)}: ${c.missing.map(esc).join(", ")}${c.similar
+        ? `<br>Gleiche Sorte wie ${esc(c.similar)}? Dann diese Orca Filament-ID eintragen.` : ""}</div></td></tr>`).join("")}</tbody></table></details></section>`;
+}
+
 /* ---------- Lager ---------- */
 function renderInventory(st) {
   const q = $("#q").value.trim().toLowerCase(), grp = $("#grp").value;
@@ -422,7 +436,7 @@ async function refresh() {
         <span class="small">In TrueNAS bei der App <b>spoolbridge</b> auf <b>Stop</b> und dann <b>Start</b> klicken.
         Damit das neue Image geladen wird, muss in der App-YAML <code>pull_policy: always</code> stehen.</span></div>` : "";
     }
-    renderUnknown(state); renderScales(state); renderReady(state); renderPrinters(state); renderInventory(state); renderEvents(state);
+    renderUnknown(state); renderScales(state); renderReady(state); renderPrinters(state); renderCalib(state); renderInventory(state); renderEvents(state);
   } catch (e) { /* Bridge kurz nicht erreichbar */ }
 }
 $("#q").addEventListener("input", () => state && renderInventory(state));
