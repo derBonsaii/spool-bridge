@@ -463,6 +463,7 @@ Beim nächsten Scan einer Spule dieser Linie sendet die Bridge `SET_PRESSURE_ADV
 
 Mit `calibration: true` beim Drucker legt die Bridge in Spoolman am Filament das Feld **Kalibrierung sv08** an. Dort kreuzt du die erledigten Orca-Tests an: Temperatur, Volumenfluss, Pressure Advance, Flussrate, Rückzug.
 
+- Ein Häkchen heisst **erledigt oder nicht nötig**, z. B. wenn die Temperatur schon passt.
 - Die Bridge prüft jede Minute. Kommt ein **neues Filament** dazu, bei dem noch Tests offen sind, meldet sie es einmal: in den Ereignissen und, falls `notify_url` gesetzt ist, aufs Handy.
 - Auf der Statusseite steht unter **Kalibrierung offen**, was noch fehlt. Dort erscheinen auch die Filamente, die es beim ersten Start schon gab. Für sie kommt keine Meldung.
 - **Pro Sorte, nicht pro Farbe:** Filamente mit derselben Orca Filament-ID (oder Bambu Filament-ID) teilen sich die Häkchen. Hat eine neue Farbe noch keine ID, sieht dem Namen nach aber wie eine fertig getestete Sorte aus, steht die passende ID in der Meldung.

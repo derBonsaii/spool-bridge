@@ -388,7 +388,7 @@ function renderCalib(st) {
   const n = st.calibration.length;
   el.innerHTML = !n ? "" : `<section class="card"><h2><span class="dot" style="background:var(--warn)"></span>Kalibrierung offen
       <span class="mute small">${n} Filament${n === 1 ? "" : "e"}</span></h2>
-    <div class="mute small">Erledigte Tests in Spoolman beim Filament ankreuzen. Farben mit gleicher Orca Filament-ID gelten zusammen.</div>
+    <div class="mute small">Erledigte oder nicht nötige Tests in Spoolman beim Filament ankreuzen. Farben mit gleicher Orca Filament-ID gelten zusammen.</div>
     <details${open ? " open" : ""}><summary>anzeigen</summary><table><tbody>${st.calibration.map(c => `<tr><td>${sw(c.color)}</td>
       <td>${esc(c.label)}<div class="mute small">${esc(c.printer)}: ${c.missing.map(esc).join(", ")}${c.similar
         ? `<br>Gleiche Sorte wie ${esc(c.similar)}? Dann diese Orca Filament-ID eintragen.` : ""}</div></td></tr>`).join("")}</tbody></table></details></section>`;
