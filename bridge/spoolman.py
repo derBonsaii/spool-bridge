@@ -125,6 +125,7 @@ class Spoolman:
         """Legt die benötigten Extra-Felder an, falls sie fehlen.
 
         filament_fields: zusätzliche Filament-Felder {key: (Name, Typ)}, z.B. K-Werte.
+        Mit einer Liste als drittem Eintrag wird es eine Mehrfachauswahl.
         """
         wanted = {
             "spool": {NFC_FIELD: ("NFC Tag", "text"), BAMBU_UUID_FIELD: ("Bambu Spulen-UUID", "text"),
@@ -133,12 +134,13 @@ class Spoolman:
         }
         for entity, fields in wanted.items():
             existing = {f["key"] for f in await self._req("GET", f"/field/{entity}")}
-            for key, (name, ftype) in fields.items():
+            for key, (name, ftype, *choices) in fields.items():
                 if key not in existing:
                     await self._req(
                         "POST",
                         f"/field/{entity}/{key}",
-                        json={"name": name, "field_type": ftype},
+                        json={"name": name, "field_type": ftype,
+                              **({"choices": choices[0], "multi_choice": True} if choices else {})},
                     )
                     log.info("Spoolman: Extra-Feld %s.%s angelegt", entity, key)
 
@@ -185,6 +187,12 @@ class Spoolman:
         extra = dict(spool.get("extra") or {})
         extra[key] = json.dumps(value)
         await self._req("PATCH", f"/spool/{spool['id']}", json={"extra": extra})
+
+    async def notify(self, url: str, body: dict) -> None:
+        """Meldung an einen Webhook ausserhalb von Spoolman (z.B. Home Assistant)."""
+        async with self.http.post(url, json=body) as r:
+            if r.status >= 400:
+                raise RuntimeError(f"Webhook antwortet mit {r.status}")
 
     async def set_location(self, spool_id: int, location: str) -> None:
         await self._req("PATCH", f"/spool/{spool_id}", json={"location": location})

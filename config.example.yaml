@@ -14,6 +14,9 @@ window_seconds: 60
 # Port für Web-UI und Leser-API
 port: 8099
 
+# Meldungen aufs Handy: Webhook, z.B. aus einer Home-Assistant-Automation (README, Abschnitt 11)
+# notify_url: http://192.168.1.20:8123/api/webhook/DEINE_WEBHOOK_ID
+
 printers:
   x2d:
     type: bambu
@@ -31,6 +34,7 @@ printers:
     url: http://sv08.local:7125 # Moonraker-Adresse des SV08
     location: SV08
     # orca_sync: true           # Material und Farbe je Werkzeug (INDX) für OrcaSlicer bereitstellen
+    # calibration: true         # melden, wenn ein neues Filament noch nicht fertig kalibriert ist
     # feeder_load: true         # Wandleiste: nach dem Einschieben den Lade-Dialog von INDX öffnen
 
 # Welcher NFC-Leser gehört zu welchem Drucker (reader_id aus der ESPHome-Datei)

@@ -10,6 +10,7 @@ from typing import Callable, Optional
 
 from . import __version__
 from .bambu import BambuPrinter, Slot, slot_name, tray_cali
+from .calibration import STEPS, SeenFilaments, calib_key, missing_steps, similar_profile
 from .config import Config
 from .detector import SlotDetector
 from .filament import bambu_spool_info, base_material, tray_setting
@@ -106,11 +107,14 @@ class Bridge:
         self._feeder: dict[tuple, bool] = {}     # (Klipper-Drucker, Werkzeug) -> Filament in der Leiste
         self._lane_lock = asyncio.Lock()
         self._lanes: dict[str, dict] = {}        # Klipper-Drucker -> zuletzt abgelegte Orca-Einträge
+        self.seen_filaments = SeenFilaments(None)  # main() setzt die Datei neben der config.yaml
+        self._calib_logged: set = set()          # Filamente, deren Meldung schon im Ereignis-Log steht
         self._k_quiet: dict[tuple, float] = {}  # (drucker, slot) -> bis dann nichts lernen
 
     READY_SECONDS = 900.0  # so lange bietet die Statusseite die gewogene Spule zum Zuweisen an
     TOOL_WAIT = 5.0        # s, danach läuft eine Werkzeug-Zuweisung im Hintergrund weiter
     LANE_SYNC = 30.0       # s zwischen zwei Abgleichen für OrcaSlicer
+    CALIB_POLL = 60.0      # s zwischen zwei Prüfungen auf neue, nicht kalibrierte Filamente
     MR_POLL = 5.0          # s zwischen zwei Abfragen der Klipper-Werkzeuge
     K_QUIET = 20.0  # s nach Einlegen/Setzen: K-Änderungen kommen von uns/dem Drucker, nicht vom Nutzer
 
@@ -125,6 +129,8 @@ class Bridge:
                 fields[pa_key(name)] = (f"Pressure Advance {name}", "float")
                 if p.orca_sync:
                     fields[orca_key(name)] = (f"Orca Filament-ID {name}", "text")
+            if p.calibration:
+                fields[calib_key(name)] = (f"Kalibrierung {name}", "choice", STEPS)
         return fields
 
     # ------------------------------------------------------------ Setup
@@ -370,6 +376,80 @@ class Bridge:
                         log.warning("%s: Filamente für OrcaSlicer nicht aktualisiert: %s", name, e)
                     failed.add(name)
             await asyncio.sleep(self.LANE_SYNC)
+
+    # ------------------------------------------------------------ Kalibrierung
+    def _calib_printers(self) -> list:
+        return [n for n, p in self.cfg.printers.items() if p.calibration]
+
+    def calibration_view(self, filaments: list) -> list:
+        """Nicht fertig kalibrierte Filamente fürs Web-UI."""
+        out = []
+        for printer in self._calib_printers():
+            for f in filaments:
+                missing = missing_steps(f, filaments, printer)
+                if missing:
+                    color = f.get("color_hex") or (f.get("multi_color_hexes") or "").split(",")[0]
+                    out.append({"printer": printer, "id": f["id"], "label": filament_label(f),
+                                "color": color.lstrip("#")[:6], "missing": missing,
+                                "similar": similar_profile(f, filaments, printer)})
+        return sorted(out, key=lambda x: (x["printer"], x["label"].lower()))
+
+    async def check_calibration(self) -> None:
+        """Neue Filamente suchen und melden, wenn noch Kalibriertests offen sind."""
+        if not self._calib_printers():
+            return
+        filaments = await self.spoolman.filaments()
+        ids = {f["id"] for f in filaments}
+        seen = self.seen_filaments
+        if seen.ids is None:
+            seen.save(ids)
+            return
+        failed = set()
+        for f in filaments:
+            if f["id"] in seen.ids:
+                continue
+            todo = self.calibration_text(f, filaments)
+            if not todo:
+                continue
+            text = f"{filament_label(f)}: {todo}"
+            if f["id"] not in self._calib_logged:
+                self._calib_logged.add(f["id"])
+                self.event("warn", f"Neues Filament noch nicht kalibriert – {text}")
+            if self.cfg.notify_url:
+                try:
+                    await self.spoolman.notify(self.cfg.notify_url, {
+                        "title": "Neues Filament kalibrieren", "message": text, "filament_id": f["id"]})
+                except Exception as e:  # beim nächsten Durchgang nochmals versuchen
+                    log.warning("Meldung zu Filament %s nicht zugestellt: %s",
+                                f["id"], str(e) or type(e).__name__)
+                    failed.add(f["id"])
+        seen.save(ids - failed)
+
+    def calibration_text(self, filament: dict, filaments: list) -> str:
+        """Offene Tests eines Filaments als Text, leer wenn alles erledigt ist."""
+        parts = []
+        for printer in self._calib_printers():
+            missing = missing_steps(filament, filaments, printer)
+            if not missing:
+                continue
+            part = f"{printer} offen: {', '.join(missing)}"
+            profile = similar_profile(filament, filaments, printer)
+            if profile:
+                part += f". Gleiche Sorte wie {profile}? Dann diese Orca Filament-ID eintragen"
+            parts.append(part)
+        return "; ".join(parts)
+
+    async def run_calibration_check(self) -> None:
+        failed = False
+        while True:
+            try:
+                await self.check_calibration()
+                failed = False
+            except Exception as e:  # Spoolman aus: nur einmal melden
+                if not failed:
+                    log.warning("Kalibrierstand nicht geprüft: %s", str(e) or type(e).__name__)
+                failed = True
+            await asyncio.sleep(self.CALIB_POLL)
 
     # ------------------------------------------------------------ Wandleiste
     def ready_spool_id(self) -> Optional[int]:
@@ -805,6 +885,7 @@ class Bridge:
             "printers": printers,
             "scales": scales,
             "ready": ready,
+            "calibration": self.calibration_view(filaments),
             "inventory": sorted((spool_view(sp, tuning(sp)) for sp in spools),
                                 key=lambda x: (x["location"].lower(), x["label"].lower())),
             "events": list(self.events),

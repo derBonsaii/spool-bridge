@@ -6,12 +6,14 @@ import asyncio
 import logging
 import os
 import sys
+from pathlib import Path
 
 import aiohttp
 from aiohttp import web
 
 from . import __version__
 from .bambu import BambuPrinter
+from .calibration import SeenFilaments
 from .config import load
 from .moonraker import Moonraker
 from .service import Bridge
@@ -34,6 +36,7 @@ async def main() -> None:
     async with aiohttp.ClientSession(timeout=timeout) as session:
         spoolman = Spoolman(cfg.spoolman_url, session)
         bridge = Bridge(cfg, spoolman)
+        bridge.seen_filaments = SeenFilaments(Path(path).parent / "filamente-bekannt.json")
         if os.environ.get("UPDATE_CHECK", "1") != "0":
             from .updates import UpdateChecker
             bridge.updates = UpdateChecker(session)
@@ -60,6 +63,9 @@ async def main() -> None:
 
         if any(p.orca_sync for p in cfg.printers.values()):
             lane_task = asyncio.ensure_future(bridge.run_lane_sync())  # Verweis halten
+
+        if any(p.calibration for p in cfg.printers.values()):
+            calib_task = asyncio.ensure_future(bridge.run_calibration_check())  # Verweis halten
 
         runner = web.AppRunner(make_app(bridge))
         await runner.setup()

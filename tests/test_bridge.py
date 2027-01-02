@@ -1020,3 +1020,81 @@ def test_config_feeder_and_orca_options(tmp_path):
         f.write_text(base.format(typ, opt))
         with pytest.raises(ValueError):
             load(f)
+
+
+# ---------------------------------------------------------------- Kalibrierstand
+ALL_STEPS = ["Temperatur", "Volumenfluss", "Pressure Advance", "Flussrate", "Rückzug"]
+
+
+@pytest.fixture
+async def calib(env, aiohttp_server, tmp_path):
+    from bridge.calibration import SeenFilaments
+    fake, bridge, printer, clock = env
+    hook = {"status": 200, "got": []}
+
+    async def receive(r):
+        if hook["status"] == 200:
+            hook["got"].append(await r.json())
+        return web.json_response({}, status=hook["status"])
+
+    app = web.Application()
+    app.router.add_post("/hook", receive)
+    server = await aiohttp_server(app)
+    bridge.cfg.printers["sv08"] = PrinterCfg(name="sv08", type="moonraker", location="SV08",
+                                             orca_sync=True, calibration=True)
+    bridge.cfg.notify_url = str(server.make_url("/hook"))
+    state = tmp_path / "bekannt.json"
+    bridge.seen_filaments = SeenFilaments(state)
+    fake.filaments = [_fil(1, "Matte Charcoal", orca_sv08="MATTE", kalib_sv08=ALL_STEPS),
+                      _fil(2, "Silk Gold", orca_sv08="SILK", kalib_sv08=["Temperatur"])]
+    return fake, bridge, hook, state
+
+
+async def test_calibration_notifies_once_for_new_untested_filament(calib):
+    from bridge.calibration import SeenFilaments
+    fake, bridge, hook, state = calib
+    await bridge.check_calibration()
+    assert hook["got"] == []  # Bestand beim ersten Start: nur auf der Seite
+    assert [c["id"] for c in bridge.calibration_view(fake.filaments)] == [2]
+    assert bridge.calibration_view(fake.filaments)[0]["missing"] == ALL_STEPS[1:]
+
+    bridge.seen_filaments = SeenFilaments(state)  # Neustart, währenddessen kommt eines dazu
+    fake.filaments.append(_fil(3, "Basic Blue", orca_sv08="BASIC"))
+    await bridge.check_calibration()
+    await bridge.check_calibration()
+    assert [g["filament_id"] for g in hook["got"]] == [3]
+    assert "sv08 offen: Temperatur, Volumenfluss" in hook["got"][0]["message"]
+    assert "Basic Blue" in bridge.events[0]["text"]
+
+
+async def test_calibration_is_per_sort_not_per_color(calib):
+    fake, bridge, hook, _ = calib
+    await bridge.check_calibration()
+    fake.filaments.append(_fil(3, "Matte Red", orca_sv08="MATTE"))  # gleiche Sorte, fertig getestet
+    await bridge.check_calibration()
+    assert hook["got"] == []
+    fake.filaments.append(_fil(4, "Matte White"))  # Kennung fehlt noch: melden, mit Hinweis
+    await bridge.check_calibration()
+    assert "Gleiche Sorte wie MATTE?" in hook["got"][0]["message"]
+
+
+async def test_calibration_retries_when_webhook_fails(calib):
+    fake, bridge, hook, _ = calib
+    await bridge.check_calibration()
+    fake.filaments.append(_fil(3, "Basic Blue"))
+    hook["status"] = 500
+    await bridge.check_calibration()
+    hook["status"] = 200
+    await bridge.check_calibration()
+    await bridge.check_calibration()
+    assert len(hook["got"]) == 1
+    assert sum("Basic Blue" in e["text"] for e in bridge.events) == 1
+
+
+async def test_calibration_field_and_page(calib, aiohttp_client):
+    fake, bridge, hook, _ = calib
+    await bridge.spoolman.ensure_fields(bridge.filament_fields())
+    field = next(f for f in fake.fields["filament"] if f["key"] == "kalib_sv08")
+    assert field["field_type"] == "choice" and field["multi_choice"] and field["choices"] == ALL_STEPS
+    bridge.cfg.printers["sv08"].calibration = False
+    assert (await bridge.state())["calibration"] == []

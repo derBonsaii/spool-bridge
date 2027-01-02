@@ -33,7 +33,7 @@ NFC-Spulenerkennung und Spulenwaage für **Bambu Lab X2D** (AMS) und **Klipper/M
 8. [Zusammen mit Bambuddy](#8-zusammen-mit-bambuddy)
 9. [Alltag](#9-alltag)
 10. [Verbrauchserfassung](#10-verbrauchserfassung)
-11. [K-Wert und Pressure Advance](#11-k-wert-und-pressure-advance)
+11. [K-Wert, Pressure Advance und Kalibrierstand](#11-k-wert-pressure-advance-und-kalibrierstand)
 12. [Konfiguration (config.yaml)](#12-konfiguration-configyaml)
 13. [Fehlersuche und Diagnose](#13-fehlersuche-und-diagnose)
 14. [Bekannte Grenzen](#14-bekannte-grenzen)
@@ -114,7 +114,7 @@ services:
 
 ### 3.4 Prüfen
 
-- **Logs** der App: Die erste Zeile zeigt die Version (`spool-bridge 0.9.0`). Bei Bambu-Druckern folgt `x2d: verbunden mit …`.
+- **Logs** der App: Die erste Zeile zeigt die Version (`spool-bridge 0.10.0`). Bei Bambu-Druckern folgt `x2d: verbunden mit …`.
 - **Statusseite:** `http://<NAS-IP>:8099`. Der X2D erscheint mit grünem Punkt und seinen AMS-Slots.
 - **Spoolman:** Unter *Einstellungen → Extra-Felder* hat die Bridge diese Felder angelegt:
   - bei der Spule: **NFC Tag**, **Bambu Spulen-UUID**, **Stammplatz**
@@ -428,7 +428,7 @@ Bis eine neue Spule das erste Mal gewogen wird, steht in Spoolman das volle Nenn
 
 ---
 
-## 11. K-Wert und Pressure Advance
+## 11. K-Wert, Pressure Advance und Kalibrierstand
 
 Die Bridge merkt sich pro Filament den **K-Wert des X2D** (Flow Dynamics) und den **Pressure Advance des SV08** und stellt ihn automatisch ein, sobald die Spule erkannt wird.
 
@@ -459,6 +459,35 @@ Beim nächsten Scan einer Spule dieser Linie sendet die Bridge `SET_PRESSURE_ADV
 
 > **Achtung Slicer:** Setzt dein Filamentprofil in Orca einen eigenen Pressure Advance (Häkchen «Pressure advance» im Filament), überschreibt das beim Druckstart den Wert der Bridge. Für die automatische Übernahme dort das Häkchen ausschalten.
 
+### Kalibrierstand: Meldung bei neuen Filamenten
+
+Mit `calibration: true` beim Drucker legt die Bridge in Spoolman am Filament das Feld **Kalibrierung sv08** an. Dort kreuzt du die erledigten Orca-Tests an: Temperatur, Volumenfluss, Pressure Advance, Flussrate, Rückzug.
+
+- Ein Häkchen heisst **erledigt oder nicht nötig**, z. B. wenn die Temperatur schon passt.
+- Die Bridge prüft jede Minute. Kommt ein **neues Filament** dazu, bei dem noch Tests offen sind, meldet sie es einmal: in den Ereignissen und, falls `notify_url` gesetzt ist, aufs Handy.
+- Auf der Statusseite steht unter **Kalibrierung offen**, was noch fehlt. Dort erscheinen auch die Filamente, die es beim ersten Start schon gab. Für sie kommt keine Meldung.
+- **Pro Sorte, nicht pro Farbe:** Filamente mit derselben Orca Filament-ID (oder Bambu Filament-ID) teilen sich die Häkchen. Hat eine neue Farbe noch keine ID, sieht dem Namen nach aber wie eine fertig getestete Sorte aus, steht die passende ID in der Meldung.
+
+Die Bridge merkt sich die bekannten Filamente in `filamente-bekannt.json` neben der `config.yaml`. Der Ordner muss für sie beschreibbar sein, sonst gehen nach einem Neustart Filamente unter, die in der Zwischenzeit dazukamen.
+
+**Aufs Handy mit Home Assistant:** Neue Automation → als YAML bearbeiten, Webhook-ID und Gerät anpassen:
+
+```yaml
+alias: Spoolbridge Meldung
+triggers:
+  - trigger: webhook
+    webhook_id: DEINE_WEBHOOK_ID   # lange Zufallsfolge
+    allowed_methods: [POST]
+    local_only: true
+actions:
+  - action: notify.mobile_app_DEIN_HANDY
+    data:
+      title: "{{ trigger.json.title }}"
+      message: "{{ trigger.json.message }}"
+```
+
+Danach in der `config.yaml` `notify_url: http://<HA-IP>:8123/api/webhook/DEINE_WEBHOOK_ID` eintragen. Home Assistant antwortet auch bei falscher Webhook-ID mit «OK», darum einmal mit einem Testfilament prüfen.
+
 ---
 
 ## 12. Konfiguration (config.yaml)
@@ -471,6 +500,7 @@ Vorlage: [`config.example.yaml`](config.example.yaml)
 | `storage_location` | Lagerort für entnommene Spulen ohne Stammplatz | `Lager` |
 | `window_seconds` | Zeitfenster zwischen Scan und Einstecken | `60` |
 | `port` | Port für Statusseite und Leser-API | `8099` |
+| `notify_url` | Webhook für Meldungen aufs Handy (Abschnitt 11) | – |
 
 **Drucker** (`printers:`), Bambu:
 
@@ -492,6 +522,7 @@ Vorlage: [`config.example.yaml`](config.example.yaml)
 | `url` | Moonraker-Adresse, z. B. `http://<SV08-IP>:7125` |
 | `location` | Lagerort in Spoolman, z. B. `SV08` |
 | `orca_sync` | `true`: Filamente je INDX-Werkzeug für OrcaSlicer bereitstellen (Standard: `false`) |
+| `calibration` | `true`: Kalibrierstand führen und neue, nicht fertig getestete Filamente melden (Standard: `false`, auch bei Bambu möglich) |
 | `feeder_load` | `true`: nach einer Zuweisung über die Wandleiste den Lade-Dialog von INDX öffnen (Standard: `false`) |
 
 **Leser** (`readers:`): `<reader_id>: <Druckername>`. Ohne Druckername trägt der Leser bzw. die Waage nur das Gewicht ein.
